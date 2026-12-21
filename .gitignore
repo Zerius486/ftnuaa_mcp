@@ -1,0 +1,22 @@
+# Local credentials and secrets
+cookie.json
+cookies.json
+cookies.txt
+auth.json
+.env
+.env.*
+
+# Downloaded media and temporary files
+downloads/
+*.mp4
+*.m4a
+*.part
+
+# Python / packaging / testing
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+build/
+*.egg-info/
