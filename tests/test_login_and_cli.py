@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import stat
@@ -17,7 +18,7 @@ from websockets.sync.server import serve as ws_serve
 
 from ftnuaa_mcp import browser_login as bl
 from ftnuaa_mcp.auth import parse_import_text, save_auth_file, save_cookie_file
-from ftnuaa_mcp.cli import render_client_config
+from ftnuaa_mcp.cli import build_parser, render_client_config
 from ftnuaa_mcp.config import Settings
 
 
@@ -284,3 +285,92 @@ def test_render_client_config() -> None:
 
     claude_cfg = json.loads(render_client_config("claude"))
     assert "timeoutSeconds" not in claude_cfg["mcpServers"]["ftnuaa_mcp"]
+
+
+def test_parse_oauth2_token_json_and_401() -> None:
+    tok = _make_jwt(time.time() + 3600)
+    raw_ok = json.dumps(
+        {
+            "code": "0",
+            "status": 200,
+            "result": {
+                "jwt_token": tok,
+                "refresh_token": "MOCK_REF",
+                "expires_in": 86400,
+            },
+        }
+    )
+    parsed = parse_import_text(raw_ok)
+    assert parsed["detected_format"] == "oauth2_token_json"
+    assert parsed["jwt_token"] == tok
+    assert parsed["refresh_token"] == "MOCK_REF"
+
+    raw_401 = json.dumps({"code": "-1", "message": "用户未登录或登录已过期", "status": 401})
+    with pytest.raises(ValueError, match="401"):
+        parse_import_text(raw_401)
+
+
+def test_read_pasted_credential_single_and_multiline() -> None:
+    tok = _make_jwt(time.time() + 3600)
+
+    # Single-line /oauth2/token JSON completes on first line without EOF
+    single_line = json.dumps({"code": "0", "status": 200, "result": {"jwt_token": tok}}) + "\nignored tail\n"
+    res1 = bl.read_pasted_credential(inp=io.StringIO(single_line))
+    assert res1["detected_format"] == "oauth2_token_json"
+    assert res1["jwt_token"] == tok
+
+    # Multi-line pretty-printed JSON
+    pretty = json.dumps({"jwt_token": tok, "refresh_token": "REF_MULTI"}, indent=2) + "\n"
+    res2 = bl.read_pasted_credential(inp=io.StringIO(pretty))
+    assert res2["detected_format"] == "auth_json"
+    assert res2["refresh_token"] == "REF_MULTI"
+
+    # Multi-line bash Copy as cURL
+    curl_multi = (
+        "curl 'http://ft.nuaa.edu.cn/jy-application-resourcemanage/v1/currentuser' \\\n"
+        f"  -H 'jwt-token: {tok}'\n"
+    )
+    res3 = bl.read_pasted_credential(inp=io.StringIO(curl_multi))
+    assert res3["detected_format"] == "curl"
+    assert res3["jwt_token"] == tok
+
+
+def test_terminal_url_login_end_to_end(tmp_path: Path) -> None:
+    tok = _make_jwt(time.time() + 7200)
+    inp = io.StringIO(json.dumps({"code": "0", "status": 200, "result": {"jwt_token": tok, "refresh_token": "MOCK_REF"}}) + "\n")
+    out = io.StringIO()
+    settings = Settings(
+        base_url="http://ft.nuaa.edu.cn/jy-application-resourcemanage",
+        project_root=tmp_path,
+        cookie_file=None,
+        auth_file=None,
+        jwt_token_env="",
+        cookie_env="",
+        download_dir=tmp_path / "downloads",
+    )
+
+    res = bl.terminal_url_login(settings, open_browser=False, inp=inp, out=out)
+    printed = out.getvalue()
+    assert bl.TERMINAL_LOGIN_URL in printed
+    assert bl.TOKEN_PAGE_URL in printed
+
+    assert res["detected_format"] == "oauth2_token_json"
+    assert res["has_jwt"] is True
+    assert tok not in json.dumps(res)
+    assert "MOCK_REF" not in json.dumps(res)
+
+    auth_file = tmp_path / "auth.json"
+    assert auth_file.is_file()
+    assert json.loads(auth_file.read_text(encoding="utf-8")) == {"jwt_token": tok, "refresh_token": "MOCK_REF"}
+    if os.name == "posix":
+        assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
+
+
+def test_cli_login_flags() -> None:
+    parser = build_parser()
+    a_default = parser.parse_args(["login"])
+    assert a_default.auto is False and a_default.open is False
+    a_open = parser.parse_args(["login", "--open"])
+    assert a_open.open is True and a_open.auto is False
+    a_auto = parser.parse_args(["login", "--auto", "--keep-open"])
+    assert a_auto.auto is True and a_auto.keep_open is True

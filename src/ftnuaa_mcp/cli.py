@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .auth import parse_import_text, save_auth_file, save_cookie_file
-from .browser_login import LoginError, browser_login, sync_credentials_over_ssh
+from .browser_login import LoginError, browser_login, sync_credentials_over_ssh, terminal_url_login
 from .client import FtnuaaClient
 from .config import Settings, load_settings
 from .downloader import download_course_replays, download_lesson_materials, download_lesson_video
@@ -53,16 +53,24 @@ def _verify_online(settings: Settings) -> dict[str, Any]:
 
 
 def _cmd_login(args: argparse.Namespace, settings: Settings) -> int:
-    profile_dir = Path(args.profile_dir).expanduser() if args.profile_dir else None
     try:
-        saved = browser_login(
-            settings,
-            browser_path=args.browser,
-            profile_dir=profile_dir,
-            timeout_sec=args.timeout,
-            keep_open=args.keep_open,
-            out=sys.stderr,
-        )
+        if args.auto:
+            profile_dir = Path(args.profile_dir).expanduser() if args.profile_dir else None
+            saved = browser_login(
+                settings,
+                browser_path=args.browser,
+                profile_dir=profile_dir,
+                timeout_sec=args.timeout,
+                keep_open=args.keep_open,
+                out=sys.stderr,
+            )
+        else:
+            saved = terminal_url_login(
+                settings,
+                open_browser=args.open,
+                inp=sys.stdin,
+                out=sys.stderr,
+            )
     except LoginError as exc:
         print(f"登录失败: {exc}", file=sys.stderr)
         return 1
@@ -141,11 +149,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_health = sub.add_parser("health", help="Inspect local credentials and optionally test online login")
     p_health.add_argument("--online", action="store_true", help="Call /v1/currentuser to verify session")
 
-    p_login = sub.add_parser("login", help="Open visible Edge/Chrome for manual QR/password login and save credentials")
-    p_login.add_argument("--browser", default="", help="Explicit path to Edge/Chrome/Chromium executable")
-    p_login.add_argument("--profile-dir", default="", help="Persistent browser profile dir (default: .ftnuaa/browser_profile)")
-    p_login.add_argument("--timeout", type=float, default=300.0, help="Login timeout in seconds")
-    p_login.add_argument("--keep-open", action="store_true", help="Keep browser window open after saving credentials")
+    p_login = sub.add_parser(
+        "login",
+        help="Print clickable login URL and paste returned JSON (default, works headless & cross-platform); pass --auto for Edge/Chrome auto-capture",
+    )
+    p_login.add_argument("--open", action="store_true", help="Also try opening the login URL in the default browser")
+    p_login.add_argument("--auto", action="store_true", help="Use visible Edge/Chrome CDP auto-capture mode (zero copy-paste, desktop only)")
+    p_login.add_argument("--browser", default="", help="[--auto] Explicit path to Edge/Chrome/Chromium executable")
+    p_login.add_argument("--profile-dir", default="", help="[--auto] Persistent browser profile dir (default: .ftnuaa/browser_profile)")
+    p_login.add_argument("--timeout", type=float, default=300.0, help="[--auto] Login timeout in seconds")
+    p_login.add_argument("--keep-open", action="store_true", help="[--auto] Keep browser window open after saving credentials")
     p_login.add_argument("--no-verify", action="store_true", help="Skip online verification after saving credentials")
     p_login.add_argument("--sync-to", default="", help="Optional SSH destination <host>[:<remote_dir>] to sync saved credentials")
 

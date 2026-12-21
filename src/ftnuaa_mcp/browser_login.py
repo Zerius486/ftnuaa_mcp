@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
 import time
+import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,10 +27,15 @@ from urllib.parse import urlparse
 import httpx
 from websockets.sync.client import connect as ws_connect
 
-from .auth import REQUIRED_SESSION_COOKIE, decode_jwt_exp, save_auth_file, save_cookie_file
+from .auth import REQUIRED_SESSION_COOKIE, decode_jwt_exp, parse_import_text, save_auth_file, save_cookie_file
 from .config import Settings
 
 LOGIN_URL = "http://ft.nuaa.edu.cn"
+TOKEN_PAGE_URL = "http://ft.nuaa.edu.cn/jy-application-resourcemanage/oauth2/token"
+TERMINAL_LOGIN_URL = (
+    "http://ft.nuaa.edu.cn/jy-application-resourcemanage/oauth2/authorize"
+    "?json=0&returnUri=http%3A%2F%2Fft.nuaa.edu.cn%2Fjy-application-resourcemanage%2Foauth2%2Ftoken"
+)
 _TARGET_HOST = "ft.nuaa.edu.cn"
 _APP_PATH_PREFIX = "/jy-application-resourcemanage-ui"
 
@@ -359,6 +366,110 @@ def browser_login(
         saved_cookie = save_cookie_file(cookie_target, cookies)
 
     return {
+        "auth_file": str(saved_auth) if saved_auth else None,
+        "cookie_file": str(saved_cookie) if saved_cookie else None,
+        "has_jwt": bool(jwt_token),
+        "has_session_cookie": has_session_cookie,
+        "cookie_count": len(cookies),
+        "expires_at": _format_exp(decode_jwt_exp(jwt_token)) if jwt_token else None,
+    }
+
+
+def _looks_multiline(first_line: str) -> bool:
+    s = first_line.strip()
+    if not s:
+        return False
+    if s[0] in "{[#":
+        return True
+    if re.match(r"^(?:curl(?:\.exe)?|Invoke-WebRequest)\b", s, re.IGNORECASE):
+        return True
+    return False
+
+
+def read_pasted_credential(inp: Any = None, out: Any = None) -> dict[str, Any]:
+    """Read a pasted credential from stdin, returning immediately when a valid single-line payload completes."""
+    stream = sys.stdin if inp is None else inp
+    lines: list[str] = []
+    first_nonempty = ""
+    last_error = ""
+
+    while True:
+        line = stream.readline()
+        if line == "":
+            break
+        stripped = line.strip()
+        if not stripped:
+            if lines:
+                break
+            continue
+        if not first_nonempty:
+            first_nonempty = stripped
+        lines.append(line)
+        buf = "".join(lines)
+        try:
+            return parse_import_text(buf)
+        except ValueError as exc:
+            last_error = str(exc)
+            if not _looks_multiline(first_nonempty):
+                # Give one chance for wrapped lines only if it looks like a multi-line structure.
+                raise LoginError(last_error) from exc
+
+    if not lines:
+        raise LoginError("未检测到输入内容。请粘贴 /oauth2/token 页面的 JSON（或 Copy as cURL / cookie.json / jwt-token）。")
+    buf = "".join(lines)
+    try:
+        return parse_import_text(buf)
+    except ValueError as exc:
+        raise LoginError(str(exc)) from exc
+
+
+def terminal_url_login(
+    settings: Settings,
+    *,
+    open_browser: bool = False,
+    inp: Any = None,
+    out: Any = None,
+) -> dict[str, Any]:
+    """Google-CLI-style terminal URL login flow that works on both headless SSH and desktop hosts."""
+    target_out = sys.stderr if out is None else out
+    print("", file=target_out, flush=True)
+    print("请在浏览器中打开以下链接完成南航统一身份认证（建议勾选「7天免登录」）：", file=target_out, flush=True)
+    print("", file=target_out, flush=True)
+    print(f"  {TERMINAL_LOGIN_URL}", file=target_out, flush=True)
+    print("", file=target_out, flush=True)
+    print("若登录后停留在飞天云课堂首页而未显示 JSON，请再打开：", file=target_out, flush=True)
+    print(f"  {TOKEN_PAGE_URL}", file=target_out, flush=True)
+    print("", file=target_out, flush=True)
+    print("看到返回的 JSON 页面后，按 Ctrl+A 全选、Ctrl+C 复制，粘贴到下方并回车", file=target_out, flush=True)
+    print("（也兼容 Copy as cURL、cookie.json、cookies.txt 或裸 jwt-token）：", file=target_out, flush=True)
+
+    if open_browser:
+        try:
+            opened = webbrowser.open(TERMINAL_LOGIN_URL)
+            if opened:
+                print("（已尝试用默认浏览器打开登录链接）", file=target_out, flush=True)
+        except Exception:
+            pass
+
+    print("> ", end="", file=target_out, flush=True)
+    parsed = read_pasted_credential(inp=inp, out=target_out)
+
+    saved_auth: Path | None = None
+    saved_cookie: Path | None = None
+    jwt_token = parsed["jwt_token"]
+    refresh_token = parsed["refresh_token"]
+    cookies = parsed["cookies"]
+
+    if jwt_token:
+        auth_target = settings.auth_file or (settings.project_root / "auth.json")
+        saved_auth = save_auth_file(auth_target, jwt_token, refresh_token)
+    if cookies:
+        cookie_target = settings.cookie_file or (settings.project_root / "cookie.json")
+        saved_cookie = save_cookie_file(cookie_target, cookies)
+
+    has_session_cookie = any(c.get("name") == REQUIRED_SESSION_COOKIE for c in cookies)
+    return {
+        "detected_format": parsed["detected_format"],
         "auth_file": str(saved_auth) if saved_auth else None,
         "cookie_file": str(saved_cookie) if saved_cookie else None,
         "has_jwt": bool(jwt_token),

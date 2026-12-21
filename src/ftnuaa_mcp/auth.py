@@ -258,6 +258,12 @@ def parse_import_text(raw: str) -> dict[str, Any]:
             }
 
         if isinstance(data, dict):
+            msg = str(data.get("message") or "")
+            if data.get("status") == 401 or "未登录" in msg or "已过期" in msg:
+                raise ValueError(
+                    "该 JSON 显示未登录或登录已过期（401），请先在浏览器完成南航统一身份认证后再刷新 /oauth2/token 页面。"
+                )
+
             jwt_token = str(data.get("jwt_token") or data.get("jwtToken") or "").strip()
             refresh_token = str(data.get("refresh_token") or data.get("refreshToken") or "").strip()
             if jwt_token:
@@ -267,6 +273,20 @@ def parse_import_text(raw: str) -> dict[str, Any]:
                     "refresh_token": refresh_token,
                     "cookies": [],
                 }
+
+            for container_key in ("result", "data"):
+                nested = data.get(container_key)
+                if isinstance(nested, dict):
+                    n_jwt = str(nested.get("jwt_token") or nested.get("jwtToken") or "").strip()
+                    n_ref = str(nested.get("refresh_token") or nested.get("refreshToken") or "").strip()
+                    if n_jwt:
+                        return {
+                            "detected_format": "oauth2_token_json",
+                            "jwt_token": n_jwt,
+                            "refresh_token": n_ref,
+                            "cookies": [],
+                        }
+
             if isinstance(data.get("cookies"), list):
                 cookies = [
                     {

@@ -16,20 +16,30 @@ uv sync
 
 需要音频提取（`audio_only=true`）或 HLS `.m3u8` 转封装时，需本机已安装 `ffmpeg`。
 
-### 2. 一键弹窗登录（推荐）
+### 2. 一条命令登录
+
+**默认方式（终端打印链接，类似 `gcloud` / Google CLI，通用于 Windows / macOS / Linux / SSH 无桌面服务器及任意浏览器）**：
 
 ```bash
 uv run ftnuaa-cli login
 ```
 
-- 自动探测并拉起本机已有的 Edge / Chrome / Chromium（无需安装 Playwright 浏览器内核，也不碰你的日常浏览器数据）。
-- 在弹出窗口的官方统一身份认证页**扫码或输密码登录**（建议勾选「**7天免登录**」）。
-- 进入飞天云课堂首页后，工具自动读取本地 `jwt_token` 与会话 Cookie，以 `0600` 权限写入 `auth.json` 与 `cookie.json`，完成在线校验并自动关闭窗口。
-- 独立浏览器配置保存在 `.ftnuaa/browser_profile/`（已 gitignore）；Token 过期（约 24 小时）后再次运行 `uv run ftnuaa-cli login`，勾选过「7天免登录」时通常几秒自动完成并关窗。
+1. 终端打印可点击的飞天云课堂登录链接（加 `--open` 可同时尝试用默认浏览器打开）；
+2. 在浏览器完成南航统一身份认证（支持扫码或密码，建议勾选「**7天免登录**」），页面显示 JSON（若停留在首页，再点终端提示的 `/oauth2/token` 备用链接）；
+3. 按 `Ctrl+A`、`Ctrl+C` 复制整页 JSON，回到终端粘贴并回车（单行 JSON 无需 `Ctrl+D`，自动以 `0600` 权限写入 `auth.json` 并立即在线校验）。
 
-> **无桌面/远程服务器用法**：
-> - 在桌面电脑运行 `uv run ftnuaa-cli login --sync-to <ssh-host>`（默认同步到 `~/projects/ftnuaa_mcp`，也可写 `<ssh-host>:<remote_dir>`）；
-> - 或使用万能导入：`uv run ftnuaa-cli auth import <文件或 ->`（自动识别 `Copy as cURL`、`auth.json`、Cookie-Editor JSON、Netscape `cookies.txt`、裸 JWT 或 `Cookie:` Header）。
+**桌面免复制模式（`--auto`，自动拉起本机 Edge / Chrome / Chromium 并自动关窗）**：
+
+```bash
+uv run ftnuaa-cli login --auto
+```
+
+- 复用系统已有浏览器（无需安装 Playwright 浏览器内核），使用独立持久化目录 `.ftnuaa/browser_profile/`（已 gitignore），不碰日常浏览器数据且能记住「7天免登录」。
+- Token 过期（约 24 小时）后再次运行 `uv run ftnuaa-cli login`（或 `--auto`）即可刷新。
+
+> **远程同步与万能导入**：
+> - `login`（含 `--auto`）支持 `--sync-to <ssh-host>`（默认同步到 `~/projects/ftnuaa_mcp`，也可写 `<ssh-host>:<remote_dir>`）；
+> - 也可直接使用 `uv run ftnuaa-cli auth import <文件或 ->`（自动识别 `/oauth2/token` JSON、`Copy as cURL`、`auth.json`、Cookie-Editor JSON、Netscape `cookies.txt`、裸 JWT 或 `Cookie:` Header）。
 
 ### 3. 一键生成 MCP 客户端配置
 
