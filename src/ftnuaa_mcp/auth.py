@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,6 +72,280 @@ def parse_cookie_header_string(raw: str, default_domain: str = "ft.nuaa.edu.cn")
     return cookies
 
 
+def _atomic_write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, path)
+    return path
+
+
+def save_auth_file(path: Path, jwt_token: str, refresh_token: str = "") -> Path:
+    """Atomically write auth.json with restrictive permissions (0600 on POSIX)."""
+    payload: dict[str, str] = {"jwt_token": jwt_token.strip()}
+    if refresh_token:
+        payload["refresh_token"] = refresh_token.strip()
+    return _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def save_cookie_file(path: Path, cookies: list[dict[str, Any]]) -> Path:
+    """Atomically write Cookie-Editor-compatible cookie.json with restrictive permissions."""
+    normalized: list[dict[str, Any]] = []
+    for c in cookies:
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        item: dict[str, Any] = {
+            "name": name,
+            "value": str(c.get("value") or ""),
+            "domain": str(c.get("domain") or "ft.nuaa.edu.cn"),
+            "path": str(c.get("path") or "/"),
+            "httpOnly": bool(c.get("httpOnly", False)),
+        }
+        exp = c.get("expirationDate")
+        if isinstance(exp, (int, float)) and exp > 0:
+            item["expirationDate"] = exp
+        normalized.append(item)
+    return _atomic_write_text(path, json.dumps(normalized, ensure_ascii=False, indent=2) + "\n")
+
+
+def _looks_like_jwt(text: str) -> bool:
+    candidate = text.strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return False
+    parts = candidate.split(".")
+    if len(parts) != 3 or not parts[0].startswith("eyJ"):
+        return False
+    pad = "=" * (-len(parts[0]) % 4)
+    try:
+        header = json.loads(base64.urlsafe_b64decode(parts[0] + pad).decode("utf-8"))
+        return isinstance(header, dict) and ("alg" in header or "typ" in header)
+    except Exception:
+        return False
+
+
+def _parse_curl_command(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Extract jwt-token header and cookies from bash/zsh/PowerShell/cmd Copy-as-cURL."""
+    # Unescape line continuations and caret escapes used by bash/cmd/PowerShell
+    cleaned = re.sub(r"\\\r?\n", " ", text)
+    cleaned = re.sub(r"`\r?\n", " ", cleaned)
+    cleaned = re.sub(r"\^\r?\n", " ", cleaned)
+    cleaned = cleaned.replace('^"', '"').replace("^'", "'")
+    # Convert PowerShell backtick-escaped quotes if present
+    cleaned = cleaned.replace('`"', '"')
+
+    jwt_token = ""
+    cookie_parts: list[str] = []
+
+    # Match -H / --header with quoted value (single or double quotes)
+    for m in re.finditer(r"(?:-H|--header)\s+(?:'([^']*)'|\"([^\"]*)\")", cleaned):
+        hdr = m.group(1) if m.group(1) is not None else m.group(2)
+        if ":" not in hdr:
+            continue
+        k, v = hdr.split(":", 1)
+        k_low = k.strip().lower()
+        v = v.strip()
+        if k_low == "jwt-token" and v:
+            jwt_token = v
+        elif k_low == "cookie" and v:
+            cookie_parts.append(v)
+
+    # Match -b / --cookie
+    for m in re.finditer(r"(?:-b|--cookie)\s+(?:'([^']*)'|\"([^\"]*)\"|([^\s]+))", cleaned):
+        val = next((g for g in m.groups() if g is not None), "").strip()
+        if val:
+            cookie_parts.append(val)
+
+    cookies: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_hdr in cookie_parts:
+        for c in parse_cookie_header_string(raw_hdr, default_domain="ft.nuaa.edu.cn"):
+            # Path hint for the known session cookie
+            if c["name"] == REQUIRED_SESSION_COOKIE:
+                c["path"] = "/jy-application-resourcemanage/"
+            if c["name"] not in seen:
+                seen.add(c["name"])
+                cookies.append(c)
+
+    return jwt_token, cookies
+
+
+def _parse_cookies_from_text(text: str) -> list[dict[str, Any]]:
+    cookies: list[dict[str, Any]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        http_only = False
+        if line.startswith("#HttpOnly_"):
+            http_only = True
+            line = line[len("#HttpOnly_") :]
+        elif line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, _include_sub, cpath, _secure, expires, name, value = parts[:7]
+        name = name.strip()
+        if not name:
+            continue
+        exp_val: float | None = None
+        try:
+            exp_num = float(expires)
+            exp_val = exp_num if exp_num > 0 else None
+        except ValueError:
+            exp_val = None
+        cookies.append(
+            {
+                "name": name,
+                "value": value,
+                "domain": domain.strip(),
+                "path": cpath.strip() or "/",
+                "httpOnly": http_only,
+                "expirationDate": exp_val,
+            }
+        )
+    return cookies
+
+
+def parse_import_text(raw: str) -> dict[str, Any]:
+    """Parse credentials from cURL, auth.json, Cookie-Editor JSON, Netscape cookies.txt, JWT, or Cookie header."""
+    stripped = (raw or "").strip()
+    if not stripped:
+        raise ValueError("导入内容为空。")
+
+    # 1. Copy as cURL (bash / zsh / PowerShell / cmd)
+    if re.match(r"^(?:curl(?:\.exe)?|Invoke-WebRequest)\b", stripped, re.IGNORECASE):
+        jwt_token, cookies = _parse_curl_command(stripped)
+        if not jwt_token and not cookies:
+            raise ValueError("未能从 cURL 命令中识别出 jwt-token 或 Cookie。")
+        return {
+            "detected_format": "curl",
+            "jwt_token": jwt_token,
+            "refresh_token": "",
+            "cookies": cookies,
+        }
+
+    # 2 & 3. JSON formats (auth.json / Cookie-Editor list / {"cookies": [...]} / dict)
+    if stripped[0] in "[{":
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON 解析失败: {exc}") from exc
+
+        if isinstance(data, list):
+            cookies = [
+                {
+                    "name": str(item.get("name") or "").strip(),
+                    "value": str(item.get("value") or ""),
+                    "domain": str(item.get("domain") or "ft.nuaa.edu.cn"),
+                    "path": str(item.get("path") or "/"),
+                    "httpOnly": bool(item.get("httpOnly", False)),
+                    "expirationDate": item.get("expirationDate"),
+                }
+                for item in data
+                if isinstance(item, dict) and str(item.get("name") or "").strip()
+            ]
+            if not cookies:
+                raise ValueError("JSON 数组中未找到有效 Cookie。")
+            return {
+                "detected_format": "cookie_json",
+                "jwt_token": "",
+                "refresh_token": "",
+                "cookies": cookies,
+            }
+
+        if isinstance(data, dict):
+            jwt_token = str(data.get("jwt_token") or data.get("jwtToken") or "").strip()
+            refresh_token = str(data.get("refresh_token") or data.get("refreshToken") or "").strip()
+            if jwt_token:
+                return {
+                    "detected_format": "auth_json",
+                    "jwt_token": jwt_token,
+                    "refresh_token": refresh_token,
+                    "cookies": [],
+                }
+            if isinstance(data.get("cookies"), list):
+                cookies = [
+                    {
+                        "name": str(item.get("name") or "").strip(),
+                        "value": str(item.get("value") or ""),
+                        "domain": str(item.get("domain") or "ft.nuaa.edu.cn"),
+                        "path": str(item.get("path") or "/"),
+                        "httpOnly": bool(item.get("httpOnly", False)),
+                        "expirationDate": item.get("expirationDate"),
+                    }
+                    for item in data["cookies"]
+                    if isinstance(item, dict) and str(item.get("name") or "").strip()
+                ]
+                if not cookies:
+                    raise ValueError("JSON cookies 字段中未找到有效 Cookie。")
+                return {
+                    "detected_format": "cookie_json",
+                    "jwt_token": "",
+                    "refresh_token": "",
+                    "cookies": cookies,
+                }
+            cookies = []
+            for k, v in data.items():
+                name = str(k).strip()
+                if not name or not isinstance(v, (str, int, float)):
+                    continue
+                cpath = "/jy-application-resourcemanage/" if name == REQUIRED_SESSION_COOKIE else "/"
+                cookies.append({"name": name, "value": str(v), "domain": "ft.nuaa.edu.cn", "path": cpath})
+            if not cookies:
+                raise ValueError("JSON 对象中未找到 jwt_token 或有效 Cookie。")
+            return {
+                "detected_format": "cookie_dict_json",
+                "jwt_token": "",
+                "refresh_token": "",
+                "cookies": cookies,
+            }
+
+    # 4. Netscape cookies.txt
+    if "\t" in stripped:
+        netscape = _parse_cookies_from_text(raw)
+        if netscape:
+            return {
+                "detected_format": "netscape_cookies",
+                "jwt_token": "",
+                "refresh_token": "",
+                "cookies": netscape,
+            }
+
+    # 5. Raw JWT token
+    if _looks_like_jwt(stripped):
+        return {
+            "detected_format": "jwt",
+            "jwt_token": stripped,
+            "refresh_token": "",
+            "cookies": [],
+        }
+
+    # 6. Raw Cookie header line
+    hdr = stripped
+    if hdr.lower().startswith("cookie:"):
+        hdr = hdr.split(":", 1)[1].strip()
+    if "=" in hdr and "\n" not in hdr:
+        cookies = parse_cookie_header_string(hdr, default_domain="ft.nuaa.edu.cn")
+        for c in cookies:
+            if c["name"] == REQUIRED_SESSION_COOKIE:
+                c["path"] = "/jy-application-resourcemanage/"
+        if cookies:
+            return {
+                "detected_format": "cookie_header",
+                "jwt_token": "",
+                "refresh_token": "",
+                "cookies": cookies,
+            }
+
+    raise ValueError(
+        "无法识别凭据格式。支持：Copy as cURL、auth.json、Cookie-Editor JSON、Netscape cookies.txt、裸 JWT 或 Cookie Header。"
+    )
+
+
 def load_cookies(path: Path) -> list[dict[str, Any]]:
     """Load cookies from Cookie-Editor JSON list, dict JSON, or Netscape cookies.txt."""
     text = path.read_text(encoding="utf-8-sig")
@@ -120,42 +396,7 @@ def load_cookies(path: Path) -> list[dict[str, Any]]:
             ]
         raise ValueError(f"Unsupported cookie JSON structure in {path}")
 
-    # Netscape cookies.txt format
-    cookies: list[dict[str, Any]] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        http_only = False
-        if line.startswith("#HttpOnly_"):
-            http_only = True
-            line = line[len("#HttpOnly_") :]
-        elif line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) < 7:
-            continue
-        domain, _include_sub, cpath, _secure, expires, name, value = parts[:7]
-        name = name.strip()
-        if not name:
-            continue
-        exp_val: float | None = None
-        try:
-            exp_num = float(expires)
-            exp_val = exp_num if exp_num > 0 else None
-        except ValueError:
-            exp_val = None
-        cookies.append(
-            {
-                "name": name,
-                "value": value,
-                "domain": domain.strip(),
-                "path": cpath.strip() or "/",
-                "httpOnly": http_only,
-                "expirationDate": exp_val,
-            }
-        )
-    return cookies
+    return _parse_cookies_from_text(text)
 
 
 def _domain_matches(cookie_domain: str, host: str) -> bool:

@@ -4,16 +4,134 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from pathlib import Path
 from typing import Any
 
+from .auth import parse_import_text, save_auth_file, save_cookie_file
+from .browser_login import LoginError, browser_login, sync_credentials_over_ssh
 from .client import FtnuaaClient
-from .config import load_settings
+from .config import Settings, load_settings
 from .downloader import download_course_replays, download_lesson_materials, download_lesson_video
 
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def render_client_config(client_name: str) -> str:
+    py_path = Path(os.path.abspath(sys.executable)).as_posix()
+    name = client_name.strip().lower()
+    if name == "codex":
+        return (
+            f"codex mcp add ftnuaa_mcp -- \"{py_path}\" -m ftnuaa_mcp.server\n\n"
+            "# 或写入 ~/.codex/config.toml:\n"
+            "[mcp_servers.ftnuaa_mcp]\n"
+            f'command = "{py_path}"\n'
+            'args = ["-m", "ftnuaa_mcp.server"]\n'
+            "tool_timeout_sec = 600"
+        )
+    server_entry: dict[str, Any] = {
+        "command": py_path,
+        "args": ["-m", "ftnuaa_mcp.server"],
+    }
+    if name == "antigravity":
+        server_entry["timeoutSeconds"] = 600
+    return json.dumps({"mcpServers": {"ftnuaa_mcp": server_entry}}, ensure_ascii=False, indent=2)
+
+
+def _verify_online(settings: Settings) -> dict[str, Any]:
+    with FtnuaaClient(settings) as client:
+        user = client.get_current_user()
+        courses = client.list_courses()
+    return {
+        "ok": True,
+        "user": user,
+        "course_count": len(courses),
+    }
+
+
+def _cmd_login(args: argparse.Namespace, settings: Settings) -> int:
+    profile_dir = Path(args.profile_dir).expanduser() if args.profile_dir else None
+    try:
+        saved = browser_login(
+            settings,
+            browser_path=args.browser,
+            profile_dir=profile_dir,
+            timeout_sec=args.timeout,
+            keep_open=args.keep_open,
+            out=sys.stderr,
+        )
+    except LoginError as exc:
+        print(f"登录失败: {exc}", file=sys.stderr)
+        return 1
+
+    result: dict[str, Any] = {"ok": True, "saved": saved}
+    if not args.no_verify:
+        try:
+            refreshed = load_settings(settings.project_root)
+            result["online"] = _verify_online(refreshed)
+        except Exception as exc:
+            result["online"] = {"ok": False, "error_type": type(exc).__name__, "error": str(exc)}
+
+    if args.sync_to:
+        files_to_sync = [
+            Path(p) for p in (saved.get("auth_file"), saved.get("cookie_file")) if p
+        ]
+        try:
+            result["sync"] = sync_credentials_over_ssh(args.sync_to, files_to_sync)
+        except LoginError as exc:
+            result["ok"] = False
+            result["sync"] = {"ok": False, "error": str(exc)}
+            _print_json(result)
+            return 1
+
+    _print_json(result)
+    return 0
+
+
+def _cmd_auth_import(args: argparse.Namespace, settings: Settings) -> int:
+    if args.source == "-":
+        raw = sys.stdin.read()
+    else:
+        src = Path(args.source).expanduser()
+        if not src.is_file():
+            print(f"找不到源文件: {src}", file=sys.stderr)
+            return 1
+        raw = src.read_text(encoding="utf-8-sig")
+
+    try:
+        parsed = parse_import_text(raw)
+    except ValueError as exc:
+        print(f"导入失败: {exc}", file=sys.stderr)
+        return 1
+
+    saved_auth: Path | None = None
+    saved_cookie: Path | None = None
+    if parsed["jwt_token"]:
+        auth_target = settings.auth_file or (settings.project_root / "auth.json")
+        saved_auth = save_auth_file(auth_target, parsed["jwt_token"], parsed["refresh_token"])
+    if parsed["cookies"]:
+        cookie_target = settings.cookie_file or (settings.project_root / "cookie.json")
+        saved_cookie = save_cookie_file(cookie_target, parsed["cookies"])
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "detected_format": parsed["detected_format"],
+        "auth_file": str(saved_auth) if saved_auth else None,
+        "cookie_file": str(saved_cookie) if saved_cookie else None,
+        "has_jwt": bool(parsed["jwt_token"]),
+        "cookie_count": len(parsed["cookies"]),
+    }
+    if not args.no_verify:
+        try:
+            refreshed = load_settings(settings.project_root)
+            result["online"] = _verify_online(refreshed)
+        except Exception as exc:
+            result["online"] = {"ok": False, "error_type": type(exc).__name__, "error": str(exc)}
+    _print_json(result)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,6 +140,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_health = sub.add_parser("health", help="Inspect local credentials and optionally test online login")
     p_health.add_argument("--online", action="store_true", help="Call /v1/currentuser to verify session")
+
+    p_login = sub.add_parser("login", help="Open visible Edge/Chrome for manual QR/password login and save credentials")
+    p_login.add_argument("--browser", default="", help="Explicit path to Edge/Chrome/Chromium executable")
+    p_login.add_argument("--profile-dir", default="", help="Persistent browser profile dir (default: .ftnuaa/browser_profile)")
+    p_login.add_argument("--timeout", type=float, default=300.0, help="Login timeout in seconds")
+    p_login.add_argument("--keep-open", action="store_true", help="Keep browser window open after saving credentials")
+    p_login.add_argument("--no-verify", action="store_true", help="Skip online verification after saving credentials")
+    p_login.add_argument("--sync-to", default="", help="Optional SSH destination <host>[:<remote_dir>] to sync saved credentials")
+
+    p_auth = sub.add_parser("auth", help="Credential management utilities")
+    auth_sub = p_auth.add_subparsers(dest="auth_command", required=True)
+    p_import = auth_sub.add_parser("import", help="Import credentials from cURL, cookie.json, cookies.txt, auth.json, JWT, or Cookie header")
+    p_import.add_argument("source", help="Input file path, or '-' to read from stdin")
+    p_import.add_argument("--no-verify", action="store_true", help="Skip online verification after import")
+
+    p_cfg = sub.add_parser("config", help="Print ready-to-paste MCP client configuration snippet")
+    p_cfg.add_argument("client", choices=("antigravity", "codex", "claude", "cursor", "generic"))
 
     sub.add_parser("terms", help="List academic terms")
 
@@ -81,6 +216,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     settings = load_settings()
+
+    if args.command == "login":
+        return _cmd_login(args, settings)
+    if args.command == "auth" and args.auth_command == "import":
+        return _cmd_auth_import(args, settings)
+    if args.command == "config":
+        print(render_client_config(args.client))
+        return 0
 
     with FtnuaaClient(settings) as client:
         try:

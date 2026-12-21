@@ -4,13 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ftnuaa-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read-only MCP server and CLI for NUAA Feitian Cloud Classroom replay and review material downloads"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.2.0,<2",
     "httpx>=0.27.0",
+    "websockets>=13.0",
 ]
 
 [project.optional-dependencies]

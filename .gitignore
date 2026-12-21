@@ -1,8 +1,9 @@
-# Local credentials and secrets
+# Local credentials, browser profile, and secrets
 cookie.json
 cookies.json
 cookies.txt
 auth.json
+.ftnuaa/
 .env
 .env.*
 

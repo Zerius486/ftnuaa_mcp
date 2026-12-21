@@ -1,37 +1,56 @@
 # ftnuaa_mcp
 
-面向南京航空航天大学“飞天云课堂”（`ft.nuaa.edu.cn`）的严格只读 MCP Server 与 CLI 工具，用于在用户手动登录后查询课程、课次与回放信息，并下载上课视频回放及复习资料（字幕/逐字稿、AI 课程概要、AI PPT 截图与 OCR 索引、课程附件列表）。
+面向南京航空航天大学“飞天云课堂”（`ft.nuaa.edu.cn`）的严格只读 MCP Server 与 CLI 工具，用于在用户正常登录后查询课程、课次与回放信息，并下载上课视频回放及复习资料（字幕/逐字稿、AI 课程概要、AI PPT 截图与 OCR 索引、课程附件列表）。
 
-## 凭据说明与刷新方式
+## 为什么不直接做纯终端扫码？
 
-本工具不自动执行 CAS 登录，也不会绕过任何反机器人校验；只从本地文件或环境变量读取用户手动导出的凭据（**严禁提交或粘贴到聊天记录中**）。
+南航统一身份认证（`authserver.nuaa.edu.cn`）本身支持扫码，但认证后跳转 `ft.nuaa.edu.cn/cloud-rbac/authorize` 必经动态反机器人校验（HTTP 412），纯 HTTP 请求无法直接走完登录回调。本项目**不破解、不绕过任何校验，也不触碰账号密码**，而是直接复用你电脑上已有的可见 **Edge / Chrome / Chromium** 窗口完成登录，体验同样只需一条命令。
 
-支持以下任一凭据来源（优先级从高到低）：
-1. `FTNUAA_JWT_TOKEN` 环境变量或本工程下的 `auth.json`（含 `jwt_token` 字段，若未过期则直接使用）
-2. `FTNUAA_COOKIE` 环境变量或本工程下的 `cookie.json` / `cookies.json` / `cookies.txt`（自动调用 `/oauth2/token` 换取 `jwt-token`，并监听文件修改时间自动热加载）
+## 三步快速开始
 
-### 刷新 `cookie.json`（推荐）
-1. 在浏览器正常登录飞天云课堂。
-2. 打开 `http://ft.nuaa.edu.cn/jy-application-resourcemanage/authority/me`，确认页面返回包含你姓名/学号的 JSON。
-3. 在该页面使用 Cookie 插件（如 Cookie-Editor 或 Get cookies.txt LOCALLY）导出并覆盖本工程下的 `cookie.json`（必须包含挂在 `/jy-application-resourcemanage/` 路径下的 `jy-application-resourcemanage` Cookie）。
-
-### 刷新 `auth.json`（备选）
-在飞天云课堂首页（`http://ft.nuaa.edu.cn/jy-application-resourcemanage-ui/#/home`）按 `F12` 打开 Console 运行：
-```js
-copy(JSON.stringify({
-  jwt_token: Object.entries(sessionStorage).find(([k]) => k.includes('JWT_TOKEN'))?.[1] || Object.entries(localStorage).find(([k]) => k.includes('JWT_TOKEN'))?.[1] || '',
-  refresh_token: Object.entries(localStorage).find(([k]) => k.includes('REFRESH_TOKEN'))?.[1] || Object.entries(sessionStorage).find(([k]) => k.includes('REFRESH_TOKEN'))?.[1] || ''
-}, null, 2))
-```
-将剪贴板内容保存为本工程下的 `auth.json`。
-
-## 安装
+### 1. 安装依赖
 
 ```bash
-uv sync --extra dev
+uv sync
 ```
 
 需要音频提取（`audio_only=true`）或 HLS `.m3u8` 转封装时，需本机已安装 `ffmpeg`。
+
+### 2. 一键弹窗登录（推荐）
+
+```bash
+uv run ftnuaa-cli login
+```
+
+- 自动探测并拉起本机已有的 Edge / Chrome / Chromium（无需安装 Playwright 浏览器内核，也不碰你的日常浏览器数据）。
+- 在弹出窗口的官方统一身份认证页**扫码或输密码登录**（建议勾选「**7天免登录**」）。
+- 进入飞天云课堂首页后，工具自动读取本地 `jwt_token` 与会话 Cookie，以 `0600` 权限写入 `auth.json` 与 `cookie.json`，完成在线校验并自动关闭窗口。
+- 独立浏览器配置保存在 `.ftnuaa/browser_profile/`（已 gitignore）；Token 过期（约 24 小时）后再次运行 `uv run ftnuaa-cli login`，勾选过「7天免登录」时通常几秒自动完成并关窗。
+
+> **无桌面/远程服务器用法**：
+> - 在桌面电脑运行 `uv run ftnuaa-cli login --sync-to <ssh-host>`（默认同步到 `~/projects/ftnuaa_mcp`，也可写 `<ssh-host>:<remote_dir>`）；
+> - 或使用万能导入：`uv run ftnuaa-cli auth import <文件或 ->`（自动识别 `Copy as cURL`、`auth.json`、Cookie-Editor JSON、Netscape `cookies.txt`、裸 JWT 或 `Cookie:` Header）。
+
+### 3. 一键生成 MCP 客户端配置
+
+```bash
+uv run ftnuaa-cli config antigravity   # 也支持 codex / claude / cursor / generic
+```
+
+将输出的配置片段粘贴到对应客户端的 MCP 配置中即可（已包含本机虚拟环境绝对路径与 600 秒长超时，避免下载大视频超时）。
+
+## 手动刷新凭据（备选）
+
+1. **刷新 `cookie.json`**：登录飞天云课堂后打开 `http://ft.nuaa.edu.cn/jy-application-resourcemanage/authority/me`（确认返回含你姓名的 JSON），在该页面用 Cookie 插件导出并覆盖 `cookie.json`。
+2. **使用 `auth import` 导入**：在浏览器 DevTools 的 Network 面板右键任意 `/jy-application-resourcemanage/v1/...` 请求 → `Copy as cURL`，执行 `uv run ftnuaa-cli auth import -` 并粘贴后按 `Ctrl+D`（Windows 按 `Ctrl+Z` 回车）。
+
+## 凭据优先级与热加载
+
+按以下顺序读取（严禁提交或粘贴到聊天记录中）：
+1. `FTNUAA_JWT_TOKEN` 环境变量或本工程下的 `auth.json`（未过期则直接使用）
+2. `FTNUAA_COOKIE` 环境变量或本工程下的 `cookie.json` / `cookies.json` / `cookies.txt`（自动调用 `/oauth2/token` 换取 `jwt-token`）
+
+工具监听凭据文件 `mtime`，更新 `auth.json` / `cookie.json` 后 MCP Server 自动热加载，无需重启。
 
 ## 环境变量（可选）
 
@@ -45,39 +64,6 @@ uv sync --extra dev
 | `FTNUAA_DOWNLOAD_DIR` | 默认下载目录 | `<repo>/downloads` |
 | `FTNUAA_API_TIMEOUT` | API 超时（秒） | `30` |
 | `FTNUAA_DOWNLOAD_TIMEOUT` | 下载超时（秒） | `300` |
-
-## MCP 配置示例（`mcp_config.json`）
-
-推荐使用项目虚拟环境直接启动（与常规本地 stdio MCP 配置一致）：
-
-```json
-{
-  "mcpServers": {
-    "ftnuaa_mcp": {
-      "command": "<ABS_PATH_TO_FTNUAA_MCP>/.venv/bin/python",
-      "args": ["-m", "ftnuaa_mcp.server"]
-    }
-  }
-}
-```
-
-也可以通过 `uv` 启动：
-
-```json
-{
-  "mcpServers": {
-    "ftnuaa_mcp": {
-      "command": "uv",
-      "args": [
-        "--directory",
-        "<ABS_PATH_TO_FTNUAA_MCP>",
-        "run",
-        "ftnuaa-mcp"
-      ]
-    }
-  }
-}
-```
 
 ## MCP 工具列表（共 12 个，严格只读）
 
@@ -97,6 +83,9 @@ uv sync --extra dev
 ## CLI 使用示例
 
 ```bash
+uv run ftnuaa-cli login
+uv run ftnuaa-cli auth import cookies.txt
+uv run ftnuaa-cli config antigravity
 uv run ftnuaa-cli health --online
 uv run ftnuaa-cli terms
 uv run ftnuaa-cli courses
