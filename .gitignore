@@ -6,6 +6,7 @@ auth.json
 .ftnuaa/
 .env
 .env.*
+!.env.example
 
 # Downloaded media and temporary files
 downloads/

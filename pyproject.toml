@@ -4,9 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ftnuaa-mcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "Read-only MCP server and CLI for NUAA Feitian Cloud Classroom replay and review material downloads"
 readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "Daoqingfeng Cai", email = "cdqf486@nuaa.edu.cn" },
+]
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.2.0,<2",
@@ -18,6 +22,11 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Zerius486/ftnuaa_mcp"
+Repository = "https://github.com/Zerius486/ftnuaa_mcp"
+Issues = "https://github.com/Zerius486/ftnuaa_mcp/issues"
 
 [project.scripts]
 ftnuaa-mcp = "ftnuaa_mcp.server:main"

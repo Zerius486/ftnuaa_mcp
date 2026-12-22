@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ftnuaa_mcp": {
+      "command": "/abs/path/to/ftnuaa_mcp/.venv/bin/python",
+      "args": ["-m", "ftnuaa_mcp.server"],
+      "timeoutSeconds": 600,
+      "env": {
+        "FTNUAA_DOWNLOAD_DIR": "/abs/path/to/ftnuaa_mcp/downloads"
+      }
+    }
+  }
+}
