@@ -21,14 +21,21 @@ from .browser_login import (
     sync_credentials_over_ssh,
     terminal_url_login,
 )
-from .client import FtnuaaClient
-from .config import Settings, load_settings
+from .client import (
+    FtnuaaClient,
+    render_subtitles_srt,
+    render_subtitles_text,
+    render_summary_markdown,
+)
+from .config import Settings, load_settings, resolve_target_dir
 from .downloader import (
     download_course_replays,
+    download_course_resource,
     download_lesson_materials,
     download_lesson_video,
 )
 from .errors import FtnuaaError
+from .review import _atomic_write_text, export_course_outline, search_course_content
 
 
 def _print_json(data: Any) -> None:
@@ -280,6 +287,61 @@ def build_parser() -> argparse.ArgumentParser:
     p_detail.add_argument("lesson_id", type=int)
     p_detail.add_argument("--include-urls", action="store_true")
 
+    p_subs = sub.add_parser("subtitles", help="Get lesson subtitles with optional keyword, time window, and paging")
+    p_subs.add_argument("lesson_id", type=int)
+    p_subs.add_argument("--keyword", default="")
+    p_subs.add_argument("--format", choices=("text", "srt", "json"), default="text")
+    p_subs.add_argument("--start-seconds", type=float, default=None)
+    p_subs.add_argument("--end-seconds", type=float, default=None)
+    p_subs.add_argument("--offset", type=int, default=0)
+    p_subs.add_argument("--max-segments", type=int, default=0)
+    p_subs.add_argument("--export-file", action="store_true")
+    p_subs.add_argument("--subdir", default="")
+    p_subs.add_argument("--output-dir", default="")
+
+    p_sum = sub.add_parser("summary", help="Get lesson AI summary")
+    p_sum.add_argument("lesson_id", type=int)
+    p_sum.add_argument("--format", choices=("json", "md"), default="json")
+
+    p_ppt = sub.add_parser("ppt", help="Get lesson AI PPT slides with optional keyword and page filtering")
+    p_ppt.add_argument("lesson_id", type=int)
+    p_ppt.add_argument("--no-ocr", action="store_true")
+    p_ppt.add_argument("--keyword", default="")
+    p_ppt.add_argument("--page-start", type=int, default=None)
+    p_ppt.add_argument("--page-end", type=int, default=None)
+    p_ppt.add_argument("--max-slides", type=int, default=0)
+
+    p_res = sub.add_parser("resources", help="List uploaded course resources (paginated & normalized)")
+    p_res.add_argument("tecl_id", type=int)
+    p_res.add_argument("--lesson-id", type=int, default=None)
+    p_res.add_argument("--include-urls", action="store_true")
+
+    p_dlr = sub.add_parser("download-resource", help="Download a single course resource by resource_id")
+    p_dlr.add_argument("tecl_id", type=int)
+    p_dlr.add_argument("resource_id")
+    p_dlr.add_argument("--lesson-id", type=int, default=None)
+    p_dlr.add_argument("--subdir", default="")
+    p_dlr.add_argument("--output-dir", default="")
+    p_dlr.add_argument("--on-conflict", choices=("skip", "overwrite", "rename"), default="skip")
+
+    p_search = sub.add_parser("search", help="Search course subtitles, AI summaries, and PPT OCR (local-first)")
+    p_search.add_argument("tecl_id", type=int)
+    p_search.add_argument("query")
+    p_search.add_argument("--sources", default="subtitles,summary,ppt")
+    p_search.add_argument("--week", type=int, default=None)
+    p_search.add_argument("--max-results", type=int, default=30)
+    p_search.add_argument("--local-only", action="store_true")
+    p_search.add_argument("--max-online-lessons", type=int, default=30)
+
+    p_outline = sub.add_parser("export-outline", help="Export aggregated course outline markdown")
+    p_outline.add_argument("tecl_id", type=int)
+    p_outline.add_argument("--week-from", type=int, default=None)
+    p_outline.add_argument("--week-to", type=int, default=None)
+    p_outline.add_argument("--local-only", action="store_true")
+    p_outline.add_argument("--subdir", default="")
+    p_outline.add_argument("--output-dir", default="")
+    p_outline.add_argument("--on-conflict", choices=("skip", "overwrite", "rename"), default="overwrite")
+
     p_dlv = sub.add_parser("download-video", help="Download video replay(s) for a lesson")
     p_dlv.add_argument("lesson_id", type=int)
     p_dlv.add_argument("--views", default="auto")
@@ -288,12 +350,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_dlv.add_argument("--output-dir", default="")
     p_dlv.add_argument("--on-conflict", choices=("skip", "overwrite", "rename"), default="skip")
 
-    p_dlm = sub.add_parser("download-materials", help="Download subtitles, AI summary, and AI PPT slides")
+    p_dlm = sub.add_parser("download-materials", help="Download subtitles, AI summary, AI PPT slides, and lecture notes")
     p_dlm.add_argument("lesson_id", type=int)
     p_dlm.add_argument("--no-subtitles", action="store_true")
     p_dlm.add_argument("--subtitle-formats", default="srt,txt")
     p_dlm.add_argument("--no-summary", action="store_true")
     p_dlm.add_argument("--no-ppt", action="store_true")
+    p_dlm.add_argument("--no-lecture-notes", action="store_true")
     p_dlm.add_argument("--subdir", default="")
     p_dlm.add_argument("--output-dir", default="")
     p_dlm.add_argument("--on-conflict", choices=("skip", "overwrite", "rename"), default="skip")
@@ -311,6 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dlc.add_argument("--no-subtitles", action="store_true")
     p_dlc.add_argument("--no-summary", action="store_true")
     p_dlc.add_argument("--no-ppt", action="store_true")
+    p_dlc.add_argument("--no-lecture-notes", action="store_true")
+    p_dlc.add_argument("--include-resources", action="store_true")
     p_dlc.add_argument("--subdir", default="")
     p_dlc.add_argument("--output-dir", default="")
     p_dlc.add_argument("--on-conflict", choices=("skip", "overwrite", "rename"), default="skip")
@@ -365,6 +430,121 @@ async def _run_async_command(args: argparse.Namespace, settings: Settings) -> tu
         if args.command == "detail":
             detail = await client.get_lesson_detail(args.lesson_id, include_urls=args.include_urls)
             return 0, detail
+        if args.command == "subtitles":
+            data = await client.get_lesson_subtitles(
+                args.lesson_id,
+                keyword=args.keyword,
+                max_segments=args.max_segments,
+                start_seconds=args.start_seconds,
+                end_seconds=args.end_seconds,
+                offset=args.offset,
+            )
+            if args.format == "json":
+                rendered = json.dumps(data, ensure_ascii=False, indent=2)
+                ext = "json"
+            elif args.format == "srt":
+                rendered = render_subtitles_srt(data["segments"])
+                ext = "srt"
+            else:
+                rendered = render_subtitles_text(data["segments"], include_timestamps=True)
+                ext = "txt"
+            if args.export_file:
+                target_dir = resolve_target_dir(
+                    settings.download_dir,
+                    subdir=args.subdir,
+                    output_dir=args.output_dir,
+                    allow_external_output_dir=True,
+                )
+                parts = [f"subtitles_{args.lesson_id}"]
+                if args.start_seconds is not None:
+                    parts.append(f"{int(args.start_seconds)}s")
+                if args.end_seconds is not None:
+                    parts.append(f"to{int(args.end_seconds)}s")
+                fname = "_".join(parts) + f".{ext}"
+                w_info = await asyncio.to_thread(_atomic_write_text, target_dir / fname, rendered, "overwrite")
+                return 0, {
+                    "ok": True,
+                    "lesson_id": args.lesson_id,
+                    "format": args.format,
+                    "total_segments": data["total_segments"],
+                    "returned_segments": data["returned_segments"],
+                    "offset": data["offset"],
+                    "has_more": data["has_more"],
+                    "truncated": data["truncated"],
+                    "path": w_info["path"],
+                    "bytes": w_info["bytes"],
+                }
+            if args.format == "json":
+                return 0, data
+            return 0, {
+                "lesson_id": args.lesson_id,
+                "total_segments": data["total_segments"],
+                "returned_segments": data["returned_segments"],
+                "offset": data["offset"],
+                "has_more": data["has_more"],
+                "truncated": data["truncated"],
+                "content": rendered,
+            }
+        if args.command == "summary":
+            summ = await client.get_lesson_ai_summary(args.lesson_id)
+            if args.format == "md":
+                md = render_summary_markdown(summ, {"lesson_id": args.lesson_id}) if summ.get("available") else ""
+                return 0, {"lesson_id": args.lesson_id, "available": summ.get("available", False), "content": md}
+            return 0, summ
+        if args.command == "ppt":
+            ppt = await client.get_lesson_ai_ppt(
+                args.lesson_id,
+                include_ocr=not args.no_ocr,
+                keyword=args.keyword,
+                page_start=args.page_start,
+                page_end=args.page_end,
+                max_slides=args.max_slides,
+            )
+            return 0, ppt
+        if args.command == "resources":
+            res = await client.list_course_resources(
+                args.tecl_id,
+                lesson_id=args.lesson_id,
+                include_urls=args.include_urls,
+            )
+            return 0, res
+        if args.command == "download-resource":
+            res = await download_course_resource(
+                client,
+                args.tecl_id,
+                args.resource_id,
+                lesson_id=args.lesson_id,
+                subdir=args.subdir,
+                output_dir=args.output_dir,
+                on_conflict=args.on_conflict,
+                allow_external_output_dir=True,
+            )
+            return 0, res
+        if args.command == "search":
+            res = await search_course_content(
+                client,
+                args.tecl_id,
+                args.query,
+                sources=args.sources,
+                week=args.week,
+                max_results=args.max_results,
+                local_only=args.local_only,
+                max_online_lessons=args.max_online_lessons,
+            )
+            return 0, res
+        if args.command == "export-outline":
+            res = await export_course_outline(
+                client,
+                args.tecl_id,
+                week_from=args.week_from,
+                week_to=args.week_to,
+                local_only=args.local_only,
+                subdir=args.subdir,
+                output_dir=args.output_dir,
+                on_conflict=args.on_conflict,
+                allow_external_output_dir=True,
+            )
+            return 0, res
         if args.command == "download-video":
             res = await download_lesson_video(
                 client,
@@ -385,6 +565,7 @@ async def _run_async_command(args: argparse.Namespace, settings: Settings) -> tu
                 subtitle_formats=args.subtitle_formats,
                 include_summary=not args.no_summary,
                 include_ppt=not args.no_ppt,
+                include_lecture_notes=not args.no_lecture_notes,
                 subdir=args.subdir,
                 output_dir=args.output_dir,
                 on_conflict=args.on_conflict,
@@ -406,6 +587,8 @@ async def _run_async_command(args: argparse.Namespace, settings: Settings) -> tu
                 include_subtitles=not args.no_subtitles,
                 include_summary=not args.no_summary,
                 include_ppt=not args.no_ppt,
+                include_lecture_notes=not args.no_lecture_notes,
+                include_resources=args.include_resources,
                 subdir=args.subdir,
                 output_dir=args.output_dir,
                 on_conflict=args.on_conflict,

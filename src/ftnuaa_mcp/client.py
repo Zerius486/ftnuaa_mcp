@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -15,6 +18,7 @@ from .config import Settings, validate_url
 from .errors import (
     AUTH_EXPIRED,
     HTTP_ERROR,
+    INVALID_INPUT,
     NETWORK_ERROR,
     PARSE_FAILED,
     UNSAFE_OPERATION,
@@ -228,6 +232,13 @@ class FtnuaaClient:
         self._http: httpx.AsyncClient | None = None
         self._last_req_ts: float = 0.0
         self._pace_lock: asyncio.Lock | None = None
+        self._terms_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._courses_cache: dict[int | None, tuple[float, list[dict[str, Any]]]] = {}
+
+    def clear_cache(self) -> None:
+        """Clear in-memory TTL caches for terms and courses."""
+        self._terms_cache = None
+        self._courses_cache.clear()
 
     def get_http(self) -> httpx.AsyncClient:
         """Lazily create and return the underlying AsyncClient (follow_redirects=False)."""
@@ -341,6 +352,7 @@ class FtnuaaClient:
             if resp.status_code == 401:
                 if auth_attempt == 0:
                     self.token_manager.invalidate()
+                    self.clear_cache()
                     auth_attempt += 1
                     continue
                 raise FtnuaaAuthError(
@@ -358,6 +370,7 @@ class FtnuaaClient:
                     if _is_auth_expired_json(maybe_json):
                         if auth_attempt == 0:
                             self.token_manager.invalidate()
+                            self.clear_cache()
                             auth_attempt += 1
                             continue
                         msg = str(maybe_json.get("message") or "401")
@@ -417,6 +430,10 @@ class FtnuaaClient:
         }
 
     async def list_terms(self) -> list[dict[str, Any]]:
+        ttl = self.settings.cache_ttl_seconds
+        now = time.monotonic()
+        if ttl > 0 and self._terms_cache is not None and now < self._terms_cache[0]:
+            return copy.deepcopy(self._terms_cache[1])
         payload = await self._request_json("GET", "/v1/list/termYear", params={"page": 1, "size": 50})
         raw_items = payload if isinstance(payload, list) else (payload.get("data") if isinstance(payload, dict) else [])
         terms: list[dict[str, Any]] = []
@@ -433,9 +450,16 @@ class FtnuaaClient:
                     "end_date": format_ms_timestamp(item.get("acteEndDate")),
                 }
             )
+        if ttl > 0:
+            self._terms_cache = (time.monotonic() + ttl, copy.deepcopy(terms))
         return terms
 
     async def _fetch_courses_page_set(self, term_id: int | None) -> list[dict[str, Any]]:
+        ttl = self.settings.cache_ttl_seconds
+        now = time.monotonic()
+        cached = self._courses_cache.get(term_id)
+        if ttl > 0 and cached is not None and now < cached[0]:
+            return copy.deepcopy(cached[1])
         records: list[dict[str, Any]] = []
         page_index = 1
         while True:
@@ -452,6 +476,8 @@ class FtnuaaClient:
             if page_index >= page_count or not batch:
                 break
             page_index += 1
+        if ttl > 0:
+            self._courses_cache[term_id] = (time.monotonic() + ttl, copy.deepcopy(records))
         return records
 
     async def list_courses(
@@ -670,7 +696,16 @@ class FtnuaaClient:
         lesson_id: int,
         keyword: str = "",
         max_segments: int = 0,
+        *,
+        start_seconds: float | None = None,
+        end_seconds: float | None = None,
+        offset: int = 0,
     ) -> dict[str, Any]:
+        if start_seconds is not None and end_seconds is not None and end_seconds < start_seconds:
+            raise FtnuaaError(
+                f"时间窗无效：end_seconds ({end_seconds}) 小于 start_seconds ({start_seconds})。",
+                code=INVALID_INPUT,
+            )
         payload = await self._request_json(
             "GET",
             "/v1/course_vod_subtitle_with_keyword",
@@ -689,6 +724,10 @@ class FtnuaaClient:
                 continue
             start_ms = int(item.get("bg") or 0)
             end_ms = int(item.get("ed") or start_ms)
+            if start_seconds is not None and (end_ms / 1000.0) < start_seconds:
+                continue
+            if end_seconds is not None and (start_ms / 1000.0) > end_seconds:
+                continue
             segments.append(
                 {
                     "start_ms": start_ms,
@@ -699,15 +738,20 @@ class FtnuaaClient:
                 }
             )
         total_matched = len(segments)
-        truncated = False
-        if max_segments and max_segments > 0 and len(segments) > max_segments:
-            segments = segments[:max_segments]
-            truncated = True
+        safe_offset = max(0, int(offset))
+        sliced = segments[safe_offset:]
+        if max_segments and max_segments > 0:
+            sliced = sliced[:max_segments]
+        returned = len(sliced)
+        has_more = (safe_offset + returned) < total_matched
         return {
             "lesson_id": lesson_id,
             "total_segments": total_matched,
-            "truncated": truncated,
-            "segments": segments,
+            "returned_segments": returned,
+            "offset": safe_offset,
+            "has_more": has_more,
+            "truncated": has_more,
+            "segments": sliced,
         }
 
     async def get_lesson_ai_summary(self, lesson_id: int) -> dict[str, Any]:
@@ -743,17 +787,52 @@ class FtnuaaClient:
             "mindmap": data.get("mindmap"),
         }
 
-    async def get_lesson_ai_ppt(self, lesson_id: int, include_ocr: bool = True) -> dict[str, Any]:
+    async def get_lesson_ai_ppt(
+        self,
+        lesson_id: int,
+        include_ocr: bool = True,
+        *,
+        keyword: str = "",
+        page_start: int | None = None,
+        page_end: int | None = None,
+        max_slides: int = 0,
+    ) -> dict[str, Any]:
+        if page_start is not None and page_end is not None and page_end < page_start:
+            raise FtnuaaError(
+                f"页码范围无效：page_end ({page_end}) 小于 page_start ({page_start})。",
+                code=INVALID_INPUT,
+            )
         payload = await self._request_json("GET", "/v1/course/ai/ppt", params={"courseId": lesson_id})
         data = payload.get("data") if isinstance(payload, dict) else None
         doc_list = (data.get("docList") if isinstance(data, dict) else None) or []
         if not doc_list:
-            return {"lesson_id": lesson_id, "available": False, "slide_count": 0, "slides": []}
+            return {
+                "lesson_id": lesson_id,
+                "available": False,
+                "slide_count": 0,
+                "total_slides": 0,
+                "matched_slides": 0,
+                "truncated": False,
+                "slides": [],
+            }
 
-        slides: list[dict[str, Any]] = []
+        kw = keyword.strip().lower()
+        total_slides = 0
+        matched: list[dict[str, Any]] = []
         for idx, doc in enumerate(doc_list, start=1):
             if not isinstance(doc, dict):
                 continue
+            total_slides += 1
+            if page_start is not None and idx < page_start:
+                continue
+            if page_end is not None and idx > page_end:
+                continue
+            keywords = doc.get("textKeywordList") or []
+            ocr_text = str(doc.get("ocrText") or "")
+            if kw:
+                haystack = (ocr_text + " " + " ".join(str(k) for k in keywords)).lower()
+                if kw not in haystack:
+                    continue
             seek = float(doc.get("imageSeekTime") or 0)
             entry: dict[str, Any] = {
                 "index": idx,
@@ -761,33 +840,154 @@ class FtnuaaClient:
                 "seek_seconds": seek,
                 "timestamp": format_hms(seek),
                 "image_url": doc.get("imageUrl"),
-                "keywords": doc.get("textKeywordList") or [],
+                "keywords": keywords,
             }
             if include_ocr:
-                entry["ocr_text"] = doc.get("ocrText") or ""
-            slides.append(entry)
+                entry["ocr_text"] = ocr_text
+            matched.append(entry)
+
+        matched_slides = len(matched)
+        truncated = False
+        if max_slides and max_slides > 0 and matched_slides > max_slides:
+            matched = matched[:max_slides]
+            truncated = True
         return {
             "lesson_id": lesson_id,
             "available": True,
-            "slide_count": len(slides),
-            "slides": slides,
+            "slide_count": len(matched),
+            "total_slides": total_slides,
+            "matched_slides": matched_slides,
+            "truncated": truncated,
+            "slides": matched,
         }
 
-    async def list_course_resources(self, tecl_id: int, lesson_id: int | None = None) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "teclId": tecl_id,
-            "page": {"pageIndex": 1, "pageSize": 100},
-        }
-        if lesson_id is not None:
-            body["courId"] = lesson_id
-        payload = await self._request_json("POST", "/v1/resource/upload/list", json_body=body)
-        data = payload.get("data") if isinstance(payload, dict) else {}
-        items = (data.get("list") if isinstance(data, dict) else []) or []
+    def _normalize_resource_url(self, raw_url: Any) -> str:
+        text = str(raw_url or "").strip()
+        if not text:
+            return ""
+        parsed = urlparse(text)
+        if parsed.scheme:
+            return text
+        base_parsed = urlparse(self.settings.base_url)
+        if text.startswith("/"):
+            origin = f"{base_parsed.scheme}://{base_parsed.netloc}/"
+            return urljoin(origin, text)
+        return urljoin(f"{self.settings.base_url}/", text)
+
+    async def list_course_resources(
+        self,
+        tecl_id: int,
+        lesson_id: int | None = None,
+        *,
+        include_urls: bool = False,
+    ) -> dict[str, Any]:
+        raw_items: list[dict[str, Any]] = []
+        reported_total: int | None = None
+        page_size = 100
+        for page_index in range(1, 51):
+            body: dict[str, Any] = {
+                "teclId": tecl_id,
+                "page": {"pageIndex": page_index, "pageSize": page_size},
+            }
+            if lesson_id is not None:
+                body["courId"] = lesson_id
+            payload = await self._request_json("POST", "/v1/resource/upload/list", json_body=body)
+            data = payload.get("data") if isinstance(payload, dict) else {}
+            if not isinstance(data, dict):
+                break
+            batch = data.get("list") if isinstance(data.get("list"), list) else (data.get("records") or [])
+            if not isinstance(batch, list) or not batch:
+                break
+            raw_items.extend(r for r in batch if isinstance(r, dict))
+            if data.get("totalCount") is not None:
+                try:
+                    reported_total = int(data["totalCount"])
+                except (TypeError, ValueError):
+                    pass
+            elif data.get("rowCount") is not None:
+                try:
+                    reported_total = int(data["rowCount"])
+                except (TypeError, ValueError):
+                    pass
+            if len(batch) < page_size:
+                break
+            if reported_total is not None and len(raw_items) >= reported_total:
+                break
+
+        normalized: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_items, start=1):
+            rid_raw = item.get("id")
+            if rid_raw is None:
+                rid_raw = item.get("resourceId")
+            if rid_raw is None:
+                rid_raw = item.get("fileId")
+            resource_id = str(rid_raw) if rid_raw is not None else f"res_{idx}"
+
+            raw_url = (
+                item.get("downloadUrl")
+                or item.get("fileUrl")
+                or item.get("resourceUrl")
+                or item.get("url")
+                or item.get("path")
+                or ""
+            )
+            full_url = self._normalize_resource_url(raw_url)
+            url_name = Path(urlparse(full_url).path).name if full_url else ""
+            name = str(
+                item.get("fileName")
+                or item.get("resourceName")
+                or item.get("name")
+                or item.get("title")
+                or url_name
+                or resource_id
+            ).strip()
+            ext = Path(name).suffix.lower() or (Path(url_name).suffix.lower() if url_name else "")
+
+            size_raw = item.get("fileSize")
+            if size_raw is None:
+                size_raw = item.get("resourceSize")
+            if size_raw is None:
+                size_raw = item.get("size")
+            size_bytes: int | None = None
+            size_mb: float | None = None
+            if size_raw is not None:
+                try:
+                    size_bytes = int(float(size_raw))
+                    size_mb = round(size_bytes / (1024 * 1024), 2)
+                except (TypeError, ValueError):
+                    size_bytes = None
+
+            item_lesson_id = item.get("courId")
+            if item_lesson_id is None:
+                item_lesson_id = item.get("lessonId")
+            if item_lesson_id is None:
+                item_lesson_id = item.get("courseId")
+
+            upload_raw = item.get("uploadTime") or item.get("createTime") or item.get("gmtCreate")
+            if isinstance(upload_raw, (int, float)):
+                upload_time = format_ms_timestamp(upload_raw)
+            else:
+                upload_time = str(upload_raw) if upload_raw else None
+
+            entry: dict[str, Any] = {
+                "resource_id": resource_id,
+                "name": name,
+                "ext": ext,
+                "size_bytes": size_bytes,
+                "size_mb": size_mb,
+                "lesson_id": item_lesson_id,
+                "upload_time": upload_time,
+                "downloadable": bool(full_url),
+            }
+            if include_urls:
+                entry["url"] = full_url or None
+            normalized.append(entry)
+
         return {
             "tecl_id": tecl_id,
             "lesson_id": lesson_id,
-            "total": (data.get("totalCount") if isinstance(data, dict) else len(items)) or len(items),
-            "resources": items,
+            "total": reported_total if reported_total is not None else len(normalized),
+            "resources": normalized,
         }
 
     async def fetch_subtitle_export(self, lesson_id: int, fmt: str) -> tuple[bytes, dict[str, str]]:

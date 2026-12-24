@@ -1,8 +1,8 @@
 # `ftnuaa_mcp` 工程规范
 
 ## 目录分工
-- `src/ftnuaa_mcp/`：全异步只读飞天云课堂 MCP 服务（`server.py`）、错误体系（`errors.py`）、认证与导入（`auth.py`）、浏览器/终端登录（`browser_login.py`）、只读 API 客户端（`client.py`）、断点续传下载器（`downloader.py`）与 CLI（`cli.py`）。
-- `tests/`：`test_auth.py`、`test_client_and_downloader.py`、`test_login_and_cli.py`、`test_protocol.py`、`test_server.py`。
+- `src/ftnuaa_mcp/`：全异步只读飞天云课堂 MCP 服务（`server.py`）、错误体系（`errors.py`）、认证与导入（`auth.py`）、浏览器/终端登录（`browser_login.py`）、只读 API 客户端（`client.py`）、本地优先检索/讲义/大纲引擎（`review.py`）、断点续传下载器（`downloader.py`）与 CLI（`cli.py`）。
+- `tests/`：`test_auth.py`、`test_client_and_downloader.py`、`test_login_and_cli.py`、`test_protocol.py`、`test_review_and_v05.py`、`test_server.py`。
 
 ## 核心约束
 - **严格只读与反爬红线**：仅调用只读 GET 与白名单只读 POST 接口；严禁绕过瑞数 HTTP 412、验证码或任何访问控制；不处理或保存用户账号密码。

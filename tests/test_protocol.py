@@ -22,6 +22,9 @@ EXPECTED_TOOLS = {
     "get_lesson_ai_summary",
     "get_lesson_ai_ppt",
     "list_course_resources",
+    "download_course_resource",
+    "search_course_content",
+    "export_course_outline",
     "download_lesson_video",
     "download_lesson_materials",
     "download_course_replays",
@@ -49,10 +52,20 @@ def test_stdio_tools_annotations_prompts_and_sandbox() -> None:
                     assert by_name["list_courses"].annotations.readOnlyHint is True
                     assert by_name["list_courses"].annotations.openWorldHint is True
                     assert by_name["download_lesson_video"].annotations.readOnlyHint is False
+                    assert by_name["download_course_resource"].annotations.readOnlyHint is False
+                    assert by_name["export_course_outline"].annotations.readOnlyHint is False
+                    assert by_name["get_lesson_subtitles"].annotations.readOnlyHint is False
+                    assert by_name["search_course_content"].annotations.readOnlyHint is True
                     assert by_name["download_lesson_video"].inputSchema["properties"]["lesson_id"]["minimum"] == 1
-                    assert "output_dir" not in by_name["download_lesson_video"].inputSchema["properties"]
-                    assert "output_dir" not in by_name["download_lesson_materials"].inputSchema["properties"]
-                    assert "output_dir" not in by_name["download_course_replays"].inputSchema["properties"]
+                    for tname in (
+                        "download_lesson_video",
+                        "download_lesson_materials",
+                        "download_course_replays",
+                        "download_course_resource",
+                        "export_course_outline",
+                        "get_lesson_subtitles",
+                    ):
+                        assert "output_dir" not in by_name[tname].inputSchema["properties"]
 
                     # Verify health_check tool output
                     health = await session.call_tool("health_check", {"check_online": False})
@@ -72,6 +85,16 @@ def test_stdio_tools_annotations_prompts_and_sandbox() -> None:
                     assert err_json["ok"] is False
                     assert err_json["error_code"] == "INVALID_INPUT"
 
+                    # Verify offline local-only search works without credentials or network
+                    search_call = await session.call_tool(
+                        "search_course_content",
+                        {"tecl_id": 999999, "query": "test", "local_only": True},
+                    )
+                    search_json = json.loads(search_call.content[0].text)
+                    assert search_json["ok"] is True
+                    assert search_json["local_only"] is True
+                    assert search_json["online_lessons_fetched"] == 0
+
                     # Verify built-in prompts
                     prompts = await session.list_prompts()
                     assert {p.name for p in prompts.prompts} == {
@@ -81,6 +104,6 @@ def test_stdio_tools_annotations_prompts_and_sandbox() -> None:
                         "find_topic_in_course",
                     }
                     got = await session.get_prompt("find_topic_in_course", {"course_name": "电路", "topic": "拉普拉斯"})
-                    assert "get_lesson_subtitles" in got.messages[0].content.text
+                    assert "search_course_content" in got.messages[0].content.text
 
     anyio.run(run)

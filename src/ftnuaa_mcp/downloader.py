@@ -32,10 +32,23 @@ from .errors import (
     FtnuaaAuthError,
     FtnuaaError,
 )
+from .review import (
+    ZIP_PREFIXES,
+    decode_text_bytes,
+    is_html_payload,
+    is_meaningful_subtitle,
+    is_valid_existing_subtitle,
+    parse_slides_ocr_markdown,
+    parse_srt_segments,
+    parse_summary_markdown,
+    parse_txt_segments,
+    render_lecture_notes_markdown,
+)
 
 _CHUNK_SIZE = 1024 * 1024
 _MAX_REDIRECTS = 3
 _MAX_STREAM_RETRIES = 3
+_PPT_CONCURRENCY = 4
 
 _AUTO_VIEW_PRIORITY = (5, 7, 1, 2, 6, 3, 4)
 _VIEW_ALIASES: dict[str, tuple[int, ...]] = {
@@ -54,44 +67,10 @@ _VIEW_ALIASES: dict[str, tuple[int, ...]] = {
     "student2": (4,),
 }
 
-_HTML_PREFIXES = (b"<!doctype", b"<html", b"<head", b"<body", b"<script")
-_TRIVIAL_SUBTITLE_STUBS = frozenset({"字幕", "概要", "无字幕", "暂无字幕"})
-_ZIP_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
-
-
-def _is_html_payload(data: bytes) -> bool:
-    head = data[:256].lstrip().lower()
-    return any(head.startswith(p) for p in _HTML_PREFIXES)
-
-
 def _is_zip_payload(data: bytes) -> bool:
     if not data:
         return False
-    return data.startswith(_ZIP_PREFIXES) or zipfile.is_zipfile(io.BytesIO(data))
-
-
-def _is_meaningful_subtitle(text: str) -> bool:
-    stripped = (text or "").strip()
-    if not stripped:
-        return False
-    if stripped in _TRIVIAL_SUBTITLE_STUBS:
-        return False
-    return True
-
-
-def _is_valid_existing_subtitle(path: Path) -> bool:
-    try:
-        if not path.is_file() or path.stat().st_size == 0:
-            return False
-        head = path.read_bytes()[:512]
-    except OSError:
-        return False
-    if head.startswith(_ZIP_PREFIXES) or _is_html_payload(head):
-        return False
-    # Reject tiny header-only stubs (e.g. 7-byte "字幕\n")
-    if len(head) < 64:
-        return _is_meaningful_subtitle(_decode_subtitle_bytes(head))
-    return True
+    return data.startswith(ZIP_PREFIXES) or zipfile.is_zipfile(io.BytesIO(data))
 
 
 def select_views(available_views: list[dict[str, Any]], selector: str = "auto") -> list[dict[str, Any]]:
@@ -248,7 +227,7 @@ async def _write_stream_response(
                 continue
             if not checked_html:
                 checked_html = True
-                if check_html_target and _is_html_payload(chunk):
+                if check_html_target and is_html_payload(chunk):
                     await asyncio.to_thread(fh.close)
                     fh = None
                     await asyncio.to_thread(_unlink_part)
@@ -349,7 +328,14 @@ async def stream_download_file(
                                 f"下载重定向无效或次数过多: {final_path.name}",
                                 code=HTTP_ERROR,
                             )
-                        target_url = validate_url(urljoin(target_url, loc), client.settings, allow_http_media=True)
+                        next_url = validate_url(urljoin(target_url, loc), client.settings, allow_http_media=True)
+                        cur_host = (urlparse(target_url).hostname or "").lower()
+                        next_host = (urlparse(next_url).hostname or "").lower()
+                        if next_host != cur_host:
+                            for hdr_key in list(req_headers):
+                                if hdr_key.lower() in {"jwt-token", "authorization", "cookie"}:
+                                    req_headers.pop(hdr_key, None)
+                        target_url = next_url
                         redirects_left -= 1
                         continue
 
@@ -534,15 +520,6 @@ def _write_bytes_with_conflict(dest_path: Path, data: bytes, on_conflict: str) -
     return {"path": str(final_path), "bytes": len(data), "status": "downloaded"}
 
 
-def _decode_subtitle_bytes(raw: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace")
-
-
 def _extract_subtitle_from_zip(raw_zip: bytes, fmt: str) -> str | None:
     target_ext = f".{fmt.lower()}"
     with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
@@ -550,8 +527,79 @@ def _extract_subtitle_from_zip(raw_zip: bytes, fmt: str) -> str | None:
         if not names:
             return None
         chosen = next((n for n in names if n.lower().endswith(target_ext)), names[0])
-        text = _decode_subtitle_bytes(zf.read(chosen))
-        return text if _is_meaningful_subtitle(text) else None
+        text = decode_text_bytes(zf.read(chosen))
+        return text if is_meaningful_subtitle(text) else None
+
+
+def _safe_resource_filename(name: str, fallback: str) -> str:
+    raw = str(name or "").strip() or fallback
+    suffix = Path(raw).suffix
+    if suffix and len(suffix) <= 16 and "/" not in suffix and "\\" not in suffix:
+        stem = sanitize_name(raw[: -len(suffix)], fallback=fallback)
+        safe_ext = "".join(ch for ch in suffix if ch.isalnum() or ch == ".")
+        return f"{stem}{safe_ext}"
+    return sanitize_name(raw, fallback=fallback)
+
+
+async def download_course_resource(
+    client: FtnuaaClient,
+    tecl_id: int,
+    resource_id: str,
+    *,
+    lesson_id: int | None = None,
+    subdir: str = "",
+    output_dir: str = "",
+    on_conflict: str = "skip",
+    allow_external_output_dir: bool = False,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Download a single course resource by resource_id (validated against list_course_resources)."""
+    target_dir = resolve_target_dir(
+        client.settings.download_dir,
+        subdir=subdir,
+        output_dir=output_dir,
+        allow_external_output_dir=allow_external_output_dir,
+    )
+    listing = await client.list_course_resources(tecl_id, lesson_id=lesson_id, include_urls=True)
+    target_rid = str(resource_id).strip()
+    matched = next((r for r in (listing.get("resources") or []) if str(r.get("resource_id")) == target_rid), None)
+    if matched is None:
+        raise FtnuaaError(
+            f"在教学班 {tecl_id} 中未找到 resource_id={target_rid!r} 的课程附件。",
+            code=INVALID_INPUT,
+            hint="请先调用 list_course_resources 获取有效的 resource_id。",
+        )
+    url = str(matched.get("url") or "").strip()
+    if not url:
+        raise FtnuaaAPIError(
+            f"课程附件 {target_rid} 没有可用的下载链接。",
+            code=HTTP_ERROR,
+        )
+    filename = _safe_resource_filename(str(matched.get("name") or ""), fallback=f"resource_{target_rid}")
+    dest = target_dir / filename
+    req_headers: dict[str, str] | None = None
+    url_host = (urlparse(url).hostname or "").lower()
+    base_host = (urlparse(client.settings.base_url).hostname or "").lower()
+    if url_host and url_host == base_host:
+        token = await client.token_manager.get_token(client.get_http())
+        req_headers = {"jwt-token": token}
+
+    dl_info = await stream_download_file(
+        client,
+        url,
+        dest,
+        on_conflict=on_conflict,
+        headers=req_headers,
+        progress_cb=progress_cb,
+    )
+    return {
+        "tecl_id": tecl_id,
+        "lesson_id": matched.get("lesson_id") if lesson_id is None else lesson_id,
+        "resource_id": target_rid,
+        "name": matched.get("name"),
+        "target_dir": str(target_dir),
+        **dl_info,
+    }
 
 
 async def download_lesson_video(
@@ -641,6 +689,7 @@ async def download_lesson_materials(
     subtitle_formats: str = "srt,txt",
     include_summary: bool = True,
     include_ppt: bool = True,
+    include_lecture_notes: bool = True,
     subdir: str = "",
     output_dir: str = "",
     on_conflict: str = "skip",
@@ -648,7 +697,7 @@ async def download_lesson_materials(
     detail: dict[str, Any] | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Download subtitles (auto-extracting ZIP & rejecting empty shells), AI summary, and AI PPT slides."""
+    """Download subtitles (auto-extracting ZIP & rejecting empty shells), AI summary, AI PPT slides, and lecture notes."""
     target_dir = resolve_target_dir(
         client.settings.download_dir,
         subdir=subdir,
@@ -672,6 +721,10 @@ async def download_lesson_materials(
 
     ai_features = meta.get("ai_features") if isinstance(meta.get("ai_features"), dict) else {}
 
+    loaded_summary: dict[str, Any] | None = None
+    loaded_segments: list[dict[str, Any]] | None = None
+    loaded_slides: list[dict[str, Any]] | None = None
+
     results: dict[str, Any] = {
         "lesson_id": lesson_id,
         "subj_name": meta.get("subj_name"),
@@ -692,7 +745,7 @@ async def download_lesson_materials(
                 results["subtitles"].append({"format": fmt, "status": "skipped", "reason": "unsupported format"})
                 continue
             dest = target_dir / f"subtitles.{fmt}"
-            if skip_mode and _is_valid_existing_subtitle(dest):
+            if skip_mode and is_valid_existing_subtitle(dest):
                 results["subtitles"].append(
                     {
                         "path": str(dest),
@@ -714,9 +767,9 @@ async def download_lesson_materials(
                     raw, _hdrs = await client.fetch_subtitle_export(lesson_id, fmt)
                     if _is_zip_payload(raw):
                         text_content = _extract_subtitle_from_zip(raw, fmt)
-                    elif raw and not raw.lstrip().startswith(b"{") and not _is_html_payload(raw):
-                        decoded = _decode_subtitle_bytes(raw)
-                        if _is_meaningful_subtitle(decoded):
+                    elif raw and not raw.lstrip().startswith(b"{") and not is_html_payload(raw):
+                        decoded = decode_text_bytes(raw)
+                        if is_meaningful_subtitle(decoded):
                             text_content = decoded
                 except (FtnuaaAuthError, FtnuaaAntiBotError):
                     raise
@@ -734,6 +787,8 @@ async def download_lesson_materials(
                         cached_json_subs = {"segments": []}
                 segs = cached_json_subs.get("segments") or []
                 if segs:
+                    if loaded_segments is None:
+                        loaded_segments = segs
                     if fmt == "srt":
                         candidate = render_subtitles_srt(segs)
                     elif fmt == "md":
@@ -741,13 +796,13 @@ async def download_lesson_materials(
                         candidate = f"# {title} — 课堂逐字稿\n\n" + render_subtitles_text(segs, include_timestamps=True)
                     else:
                         candidate = render_subtitles_text(segs, include_timestamps=True)
-                    if _is_meaningful_subtitle(candidate):
+                    if is_meaningful_subtitle(candidate):
                         text_content = candidate
 
             if text_content:
                 # Overwrite previously corrupted empty-ZIP/stub file when skip_mode fell through
-                write_policy = "overwrite" if (skip_mode and dest.exists() and not _is_valid_existing_subtitle(dest)) else on_conflict
-                info = _write_bytes_with_conflict(dest, text_content.encode("utf-8"), write_policy)
+                write_policy = "overwrite" if (skip_mode and dest.exists() and not is_valid_existing_subtitle(dest)) else on_conflict
+                info = await asyncio.to_thread(_write_bytes_with_conflict, dest, text_content.encode("utf-8"), write_policy)
                 info["format"] = fmt
                 info["source"] = source
                 results["subtitles"].append(info)
@@ -774,8 +829,9 @@ async def download_lesson_materials(
             except FtnuaaAPIError as exc:
                 summary = {"available": False, "error": str(exc)}
             if summary.get("available"):
+                loaded_summary = summary
                 md_text = render_summary_markdown(summary, meta)
-                md_info = _write_bytes_with_conflict(md_dest, md_text.encode("utf-8"), on_conflict)
+                md_info = await asyncio.to_thread(_write_bytes_with_conflict, md_dest, md_text.encode("utf-8"), on_conflict)
                 md_info["format"] = "md"
                 results["summary"].append(md_info)
             else:
@@ -788,7 +844,7 @@ async def download_lesson_materials(
         else:
             try:
                 docx_bytes, _hdrs = await client.fetch_summary_docx(lesson_id)
-                docx_info = _write_bytes_with_conflict(docx_dest, docx_bytes, on_conflict)
+                docx_info = await asyncio.to_thread(_write_bytes_with_conflict, docx_dest, docx_bytes, on_conflict)
                 docx_info["format"] = "docx"
                 results["summary"].append(docx_info)
             except (FtnuaaAuthError, FtnuaaAntiBotError):
@@ -796,7 +852,7 @@ async def download_lesson_materials(
             except FtnuaaAPIError as exc:
                 results["summary"].append({"format": "docx", "status": "unavailable", "reason": str(exc)})
 
-    # 3. AI PPT slides (JPEG images directly from vodserver + OCR index)
+    # 3. AI PPT slides (bounded concurrent JPEG downloads + deterministic OCR index)
     if include_ppt:
         if ai_features.get("ppt") is False:
             results["ppt"]["reason"] = "ai_features.ppt=false"
@@ -815,8 +871,7 @@ async def download_lesson_materials(
                 results["ppt"]["slide_count"] = len(slides)
                 results["ppt"]["dir"] = str(ppt_dir)
 
-                ocr_lines = [f"# {meta.get('subj_name') or f'课程 {lesson_id}'} — AI PPT 索引 ({len(slides)} 页)", ""]
-                total_slides = len(slides)
+                slide_items: list[dict[str, Any]] = []
                 for slide in slides:
                     idx = int(slide.get("index") or 0)
                     seek = float(slide.get("seek_seconds") or 0)
@@ -824,40 +879,131 @@ async def download_lesson_materials(
                     url = str(slide.get("image_url") or "")
                     suffix = Path(urlparse(url).path).suffix.lower() or ".jpg"
                     fname = f"{idx:03d}_{_format_mmss(seek)}{suffix}"
-                    dest = ppt_dir / fname
-                    if progress_cb is not None:
-                        await progress_cb(idx, total_slides, f"下载 PPT 截图 {idx}/{total_slides}")
-                    if url:
+                    slide_items.append(
+                        {
+                            "index": idx,
+                            "seek_seconds": seek,
+                            "timestamp": ts_label,
+                            "url": url,
+                            "filename": fname,
+                            "dest": ppt_dir / fname,
+                            "keywords": slide.get("keywords") or [],
+                            "ocr_text": str(slide.get("ocr_text") or "").strip(),
+                        }
+                    )
+                loaded_slides = slide_items
+
+                total_slides = len(slide_items)
+                sem = asyncio.Semaphore(_PPT_CONCURRENCY)
+                done_slides = 0
+
+                async def _dl_slide(item: dict[str, Any]) -> str:
+                    nonlocal done_slides
+                    async with sem:
                         try:
-                            info = await stream_download_file(client, url, dest, on_conflict=on_conflict)
-                            if info["status"] == "downloaded":
-                                results["ppt"]["downloaded"] += 1
-                            else:
-                                results["ppt"]["skipped"] += 1
-                        except (FtnuaaAuthError, FtnuaaAntiBotError):
-                            raise
-                        except Exception:
-                            results["ppt"]["failed"] += 1
-                    else:
-                        results["ppt"]["failed"] += 1
+                            if not item["url"]:
+                                return "failed"
+                            try:
+                                info = await stream_download_file(client, item["url"], item["dest"], on_conflict=on_conflict)
+                                return "downloaded" if info["status"] == "downloaded" else "skipped"
+                            except (FtnuaaAuthError, FtnuaaAntiBotError):
+                                raise
+                            except Exception:
+                                return "failed"
+                        finally:
+                            done_slides += 1
+                            if progress_cb is not None:
+                                await progress_cb(done_slides, total_slides, f"下载 PPT 截图 {done_slides}/{total_slides}")
 
-                    ocr_lines.append(f"## 第 {idx} 页 ({ts_label}) — `{fname}`")
+                tasks = [asyncio.create_task(_dl_slide(it)) for it in slide_items]
+                try:
+                    statuses = await asyncio.gather(*tasks)
+                except BaseException:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+
+                for st in statuses:
+                    results["ppt"][st] += 1
+
+                ocr_lines = [f"# {meta.get('subj_name') or f'课程 {lesson_id}'} — AI PPT 索引 ({len(slide_items)} 页)", ""]
+                for item in slide_items:
+                    ocr_lines.append(f"## 第 {item['index']} 页 ({item['timestamp']}) — `{item['filename']}`")
                     ocr_lines.append("")
-                    keywords = slide.get("keywords") or []
-                    if keywords:
-                        ocr_lines.append(f"关键词: {', '.join(str(k) for k in keywords)}")
+                    if item["keywords"]:
+                        ocr_lines.append(f"关键词: {', '.join(str(k) for k in item['keywords'])}")
                         ocr_lines.append("")
-                    ocr_text = str(slide.get("ocr_text") or "").strip()
-                    if ocr_text:
-                        ocr_lines.append(ocr_text)
+                    if item["ocr_text"]:
+                        ocr_lines.append(item["ocr_text"])
                         ocr_lines.append("")
 
-                idx_info = _write_bytes_with_conflict(
+                idx_info = await asyncio.to_thread(
+                    _write_bytes_with_conflict,
                     ppt_dir / "slides_ocr.md",
                     ("\n".join(ocr_lines).rstrip() + "\n").encode("utf-8"),
                     on_conflict,
                 )
                 results["ppt"]["index_file"] = idx_info["path"]
+
+    # 4. Structured lecture notes (local-only assembly, zero extra API calls)
+    if include_lecture_notes:
+        notes_dest = target_dir / "lecture_notes.md"
+        notes_final, skip_notes = _resolve_conflict(notes_dest, on_conflict)
+        if skip_notes:
+            results["lecture_notes"] = {
+                "path": str(notes_final),
+                "bytes": notes_final.stat().st_size,
+                "status": "skipped",
+            }
+        else:
+            def _load_missing_local() -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+                s_obj = loaded_summary
+                if s_obj is None:
+                    sp = target_dir / "summary.md"
+                    if sp.is_file() and sp.stat().st_size > 0:
+                        parsed_s = parse_summary_markdown(decode_text_bytes(sp.read_bytes()))
+                        if parsed_s.get("available"):
+                            s_obj = parsed_s
+                sl_obj = loaded_slides
+                if sl_obj is None:
+                    pp = target_dir / "ppt_slides" / "slides_ocr.md"
+                    if pp.is_file() and pp.stat().st_size > 0:
+                        parsed_sl = parse_slides_ocr_markdown(decode_text_bytes(pp.read_bytes()))
+                        if parsed_sl:
+                            sl_obj = parsed_sl
+                sg_obj = loaded_segments
+                if sg_obj is None:
+                    srt_p = target_dir / "subtitles.srt"
+                    txt_p = target_dir / "subtitles.txt"
+                    if is_valid_existing_subtitle(srt_p):
+                        parsed_sg = parse_srt_segments(decode_text_bytes(srt_p.read_bytes()))
+                        if parsed_sg:
+                            sg_obj = parsed_sg
+                    elif is_valid_existing_subtitle(txt_p):
+                        parsed_sg = parse_txt_segments(decode_text_bytes(txt_p.read_bytes()))
+                        if parsed_sg:
+                            sg_obj = parsed_sg
+                return s_obj, sl_obj, sg_obj
+
+            s_obj, sl_obj, sg_obj = await asyncio.to_thread(_load_missing_local)
+            notes_md = render_lecture_notes_markdown(
+                meta,
+                summary=s_obj,
+                slides=sl_obj,
+                segments=sg_obj,
+                ppt_rel_dir="ppt_slides",
+            )
+            if notes_md:
+                results["lecture_notes"] = await asyncio.to_thread(
+                    _write_bytes_with_conflict,
+                    notes_dest,
+                    notes_md.encode("utf-8"),
+                    on_conflict,
+                )
+            else:
+                results["lecture_notes"] = {"status": "unavailable"}
 
     return results
 
@@ -877,13 +1023,15 @@ async def download_course_replays(
     include_subtitles: bool = True,
     include_summary: bool = True,
     include_ppt: bool = True,
+    include_lecture_notes: bool = True,
+    include_resources: bool = False,
     subdir: str = "",
     output_dir: str = "",
     on_conflict: str = "skip",
     allow_external_output_dir: bool = False,
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Batch download replays and review materials for lessons in a teaching class."""
+    """Batch download replays, review materials, and optional course resources for a teaching class."""
     root_dir = resolve_target_dir(
         client.settings.download_dir,
         subdir=subdir,
@@ -944,10 +1092,12 @@ async def download_course_replays(
         }
 
         # Fetch lesson detail ONCE per lesson and reuse for video + materials.
-        need_materials = include_subtitles or include_summary or include_ppt
+        need_materials = include_subtitles or include_summary or include_ppt or include_lecture_notes
         lesson_detail: dict[str, Any] | None = None
         if include_video or need_materials:
             lesson_detail = await client.get_lesson_detail(lid, include_urls=include_video)
+            if lesson_detail is not None and wk is not None and lesson_detail.get("week") is None:
+                lesson_detail["week"] = wk
 
         if include_video:
             has_vod = bool(lesson.get("has_vod", True))
@@ -982,6 +1132,7 @@ async def download_course_replays(
                     include_subtitles=include_subtitles,
                     include_summary=include_summary,
                     include_ppt=include_ppt,
+                    include_lecture_notes=include_lecture_notes,
                     subdir=lesson_subdir,
                     output_dir=str(root_dir),
                     on_conflict=on_conflict,
@@ -1000,7 +1151,7 @@ async def download_course_replays(
             succeeded += 1
         manifest.append(entry)
 
-    return {
+    result: dict[str, Any] = {
         "tecl_id": tecl_id,
         "course_dir": str(root_dir / course_dir_name),
         "matched_lessons": len(filtered),
@@ -1008,3 +1159,40 @@ async def download_course_replays(
         "with_errors": failed,
         "lessons": manifest,
     }
+
+    if include_resources:
+        res_summary: dict[str, Any] = {"total": 0, "downloaded": 0, "skipped": 0, "failed": 0, "dir": str(root_dir / course_dir_name / "resources"), "items": []}
+        try:
+            listing = await client.list_course_resources(tecl_id, include_urls=True)
+            items = listing.get("resources") or []
+            res_summary["total"] = len(items)
+            base_host = (urlparse(client.settings.base_url).hostname or "").lower()
+            res_dir = root_dir / course_dir_name / "resources"
+            for r_item in items:
+                url = str(r_item.get("url") or "").strip()
+                rid = str(r_item.get("resource_id") or "")
+                if not url:
+                    res_summary["failed"] += 1
+                    res_summary["items"].append({"resource_id": rid, "name": r_item.get("name"), "status": "unavailable"})
+                    continue
+                fname = _safe_resource_filename(str(r_item.get("name") or ""), fallback=f"resource_{rid}")
+                req_headers = None
+                if (urlparse(url).hostname or "").lower() == base_host:
+                    token = await client.token_manager.get_token(client.get_http())
+                    req_headers = {"jwt-token": token}
+                try:
+                    info = await stream_download_file(client, url, res_dir / fname, on_conflict=on_conflict, headers=req_headers)
+                    res_summary["downloaded" if info["status"] == "downloaded" else "skipped"] += 1
+                    res_summary["items"].append({"resource_id": rid, "name": r_item.get("name"), **info})
+                except (FtnuaaAuthError, FtnuaaAntiBotError):
+                    raise
+                except Exception as exc:
+                    res_summary["failed"] += 1
+                    res_summary["items"].append({"resource_id": rid, "name": r_item.get("name"), "status": "failed", "error": str(exc)})
+        except (FtnuaaAuthError, FtnuaaAntiBotError):
+            raise
+        except Exception as exc:
+            res_summary["error"] = str(exc)
+        result["resources"] = res_summary
+
+    return result

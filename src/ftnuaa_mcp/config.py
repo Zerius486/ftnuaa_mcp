@@ -97,6 +97,7 @@ class Settings:
     download_timeout: float = 300.0
     max_file_mb: int = 4096
     request_delay_ms: int = 150
+    cache_ttl_seconds: float = 300.0
     extra_domains: tuple[str, ...] = ()
     user_agent: str = DEFAULT_USER_AGENT
 
@@ -150,12 +151,14 @@ def load_settings(project_root: Path | None = None) -> Settings:
     else:
         download_dir = (root / "downloads").resolve()
 
-    def parse_float(name: str, default: float) -> float:
+    def parse_float(name: str, default: float, *, allow_zero: bool = False) -> float:
         raw = getenv(name, "").strip()
         if not raw:
             return default
         try:
             value = float(raw)
+            if allow_zero:
+                return value if value >= 0 else default
             return value if value > 0 else default
         except ValueError:
             return default
@@ -189,6 +192,7 @@ def load_settings(project_root: Path | None = None) -> Settings:
         download_timeout=parse_float("FTNUAA_DOWNLOAD_TIMEOUT", 300.0),
         max_file_mb=parse_int("FTNUAA_MAX_FILE_MB", 4096, min_value=1),
         request_delay_ms=parse_int("FTNUAA_REQUEST_DELAY_MS", 150, min_value=0),
+        cache_ttl_seconds=parse_float("FTNUAA_CACHE_TTL", 300.0, allow_zero=True),
         extra_domains=extra_domains,
         user_agent=DEFAULT_USER_AGENT,
     )

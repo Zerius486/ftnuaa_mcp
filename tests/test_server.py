@@ -17,6 +17,9 @@ EXPECTED_TOOLS = {
     "get_lesson_ai_summary",
     "get_lesson_ai_ppt",
     "list_course_resources",
+    "download_course_resource",
+    "search_course_content",
+    "export_course_outline",
     "download_lesson_video",
     "download_lesson_materials",
     "download_course_replays",
@@ -30,15 +33,14 @@ EXPECTED_PROMPTS = {
 }
 
 
-def test_all_12_tools_and_4_prompts_registered() -> None:
+def test_all_15_tools_and_4_prompts_registered() -> None:
     tools = asyncio.run(mcp.list_tools())
     names = {t.name for t in tools}
-    assert len(names) == 12
+    assert len(names) == 15
     assert names == EXPECTED_TOOLS
-    # Ensure arbitrary output_dir is NOT exposed on MCP download tools
+    # Ensure arbitrary output_dir is NOT exposed on any MCP write/export tool
     for tool in tools:
-        if tool.name.startswith("download_"):
-            assert "output_dir" not in tool.inputSchema.get("properties", {})
+        assert "output_dir" not in tool.inputSchema.get("properties", {})
 
     prompts = asyncio.run(mcp.list_prompts())
     assert {p.name for p in prompts} == EXPECTED_PROMPTS

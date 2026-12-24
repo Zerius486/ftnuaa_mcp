@@ -4,9 +4,9 @@
 
 ## 核心特性
 
-- **12 个只读 MCP 工具 + 4 个内置 Prompts + 配套 CLI**：覆盖查学期、找课、看课次、读字幕/AI 概要/PPT 索引、整理复习讲义、跨课定位知识点与批量下载回放资料全场景。
-- **全异步引擎与实时进度推送**：基于 `httpx.AsyncClient`、`lifespan` 与 MCP `report_progress`；全部工具声明 `ToolAnnotations`、Pydantic 参数约束与结构化 `error_code` / `retryable` / `hint`。
-- **多视角断点续传与防空壳资料校验**：自动识别 `教师1`/`教师2`/`学生1`/`学生2`/`PPT`/`电子白板`/`合成通道` 视角与文件大小；MP4 支持 `.part` + HTTP `Range` 断点续传、断流自动重试、伪 HTML 识别与体积上限；支持 `ffmpeg`（带协议白名单与超时）纯音频 `.m4a` 提取与 HLS `.m3u8` 转封装；字幕导出自动识别完整 ZIP（含空 ZIP `PK\x05\x06`）与空壳文本并支持自愈重下。
+- **15 个只读 MCP 工具 + 4 个内置 Prompts + 配套 CLI**：覆盖查学期、找课、看课次、时间窗字幕切片、PPT 关键词/页码筛选、本地优先跨课次全文检索、结构化讲义与整课大纲导出、附件下载及批量回放下载全场景。
+- **全异步引擎、有界并发与实时进度推送**：基于 `httpx.AsyncClient`、`lifespan` 与 MCP `report_progress`；`list_terms`/`list_courses` 支持短 TTL 缓存，AI PPT 截图与在线补齐采用 `Semaphore(4)` 有界并发；全部工具声明 `ToolAnnotations`、Pydantic 参数约束与结构化 `error_code` / `retryable` / `hint`。
+- **多视角断点续传与防空壳资料校验**：自动识别 `教师1`/`教师2`/`学生1`/`学生2`/`PPT`/`电子白板`/`合成通道` 视角与文件大小；MP4 支持 `.part` + HTTP `Range` 断点续传、断流自动重试、跨主机重定向剥离敏感请求头、伪 HTML 识别与体积上限；支持 `ffmpeg`（带协议白名单与超时）纯音频 `.m4a` 提取与 HLS `.m3u8` 转封装；字幕导出自动识别完整 ZIP（含空 ZIP `PK\x05\x06`）与空壳文本并支持自愈重下；下载复习资料时默认零额外请求同步生成带 YAML Frontmatter 的结构化 `lecture_notes.md`。
 - **终端链接与本机浏览器双登录模式 + 热加载**：默认提供类似 `gcloud` 的终端可点击链接登录（全平台与无桌面 SSH 通用），桌面端支持 `--auto` 复用本机可见 Edge/Chrome/Chromium 自动抓取并关窗；另提供万能 `auth import`（支持 `/oauth2/token` JSON、`Copy as cURL`、`Copy as PowerShell`、`auth.json`、Cookie-Editor JSON、Netscape `cookies.txt`、裸 JWT 与 `Cookie:` Header）。监听凭据文件 `mtime` 自动热加载，无需重启 MCP。
 - **严格只读安全边界**：
   - 仅调用只读 GET 与白名单只读 POST 接口，API 客户端禁用自动重定向（防止跨主机泄露 `jwt-token`），并校验域名/协议白名单。
@@ -78,6 +78,7 @@ uv run ftnuaa-cli auth import path/to/cookies.txt
 | `FTNUAA_DOWNLOAD_TIMEOUT` | `300` | 文件与视频下载超时（秒） |
 | `FTNUAA_MAX_FILE_MB` | `4096` | 单文件下载体积上限（MB） |
 | `FTNUAA_REQUEST_DELAY_MS` | `150` | API 请求最小间隔（毫秒），降低触发风控风险 |
+| `FTNUAA_CACHE_TTL` | `300` | `list_terms`/`list_courses` 内存缓存 TTL（秒），设 `0` 关闭 |
 | `FTNUAA_EXTRA_DOMAINS` | 空 | 逗号分隔的附加合法媒体域名白名单 |
 
 ## 3. 接入 MCP 客户端
@@ -99,31 +100,34 @@ uv run ftnuaa-cli auth import path/to/cookies.txt
 }
 ```
 
-## 4. 工具一览（共 12 个）
+## 4. 工具一览（共 15 个）
 
 ### 基础与课程导航
 | 工具名 | 说明 |
 | --- | --- |
 | `health_check` | 检查本地凭据状态、权限告警、剩余有效期、`ffmpeg` 与白名单（不泄露凭据明文），可选 `check_online=true` |
-| `list_terms` | 列出飞天云课堂全部学期信息与当前学期标识 |
-| `list_courses` | 列出已选课程/教学班（默认当前学期），支持 `term_id`、`keyword` 与 `include_all_terms`（含进度推送） |
+| `list_terms` | 列出飞天云课堂全部学期信息与当前学期标识（支持短 TTL 缓存） |
+| `list_courses` | 列出已选课程/教学班（默认当前学期），支持 `term_id`、`keyword` 与 `include_all_terms`（含进度推送与缓存） |
 | `list_course_lessons` | 列出指定教学班（`tecl_id`）全部课次及回放、字幕、AI PPT、资料可用性标记 |
-| `list_course_resources` | 列出教学班（或指定课次）的上传课程附件列表 |
+| `list_course_resources` | 分页列出教学班（或指定课次）的上传课程附件列表与归一化 `resource_id` |
 
-### 课次详情与 AI 复习内容
+### 课次详情、精准切片与跨课检索
 | 工具名 | 说明 |
 | --- | --- |
 | `get_lesson_detail` | 查看单节课（`lesson_id`）的视频视角、时长、文件大小及 AI 功能状态（默认隐藏签名 URL） |
-| `get_lesson_subtitles` | 获取单节课字幕/逐字稿，支持 `keyword` 过滤、`max_segments` 截断与 `text`/`srt`/`json` 格式 |
+| `get_lesson_subtitles` | 获取单节课字幕/逐字稿，支持 `keyword`、`start_seconds`/`end_seconds` 时间窗、`offset`/`max_segments` 分页、`text`/`srt`/`json` 与 `export_format="file"` |
 | `get_lesson_ai_summary` | 获取单节课的 AI 课程概要、核心要点、分段摘要及思维导图 |
-| `get_lesson_ai_ppt` | 获取单节课的 AI PPT 切片列表（页码、时间戳、图片 URL、关键词与可选 OCR 文本） |
+| `get_lesson_ai_ppt` | 获取单节课的 AI PPT 切片列表，支持 `keyword`、`page_start`/`page_end` 页码区间与 `max_slides` 筛选 |
+| `search_course_content` | 本地优先跨课次全文检索字幕、AI 概要与 PPT OCR，支持 `local_only` 离线检索与有界在线补齐 |
 
-### 视频回放与资料下载
+### 回放、复习资料与大纲导出
 | 工具名 | 说明 |
 | --- | --- |
+| `export_course_outline` | 汇总整门课程各周 AI 概要为带 YAML Frontmatter 的 `course_outline.md`（本地优先，缺失项显式标注） |
+| `download_course_resource` | 按 `resource_id` 下载单个课程上传附件到本地下载根目录内（拒绝任意 URL） |
 | `download_lesson_video` | 下载单节课视频回放（`.part` 断点续传）或提取 `.m4a` 音频到下载根目录内，支持 `views` 选择、`subdir` 与冲突策略 |
-| `download_lesson_materials` | 下载单节课复习资料：字幕（自动解压 ZIP 并拒绝空壳/空 ZIP）、AI 概要（`.md` + `.docx`）及 AI PPT 截图与 OCR 索引 |
-| `download_course_replays` | 按 `lesson_ids`、`week`、`date_from`/`date_to` 与 `limit` 批量下载整门课程回放与资料（目录内采用精简命名）；遇 412/认证失效立即中止 |
+| `download_lesson_materials` | 下载单节课复习资料：字幕（防空壳）、AI 概要（`.md` + `.docx`）、有界并发 AI PPT 截图及结构化 `lecture_notes.md` |
+| `download_course_replays` | 按 `lesson_ids`、`week`、`date_from`/`date_to` 与 `limit` 批量下载整门课程回放、资料、讲义与可选附件；遇 412/认证失效立即中止 |
 
 ### 内置 MCP Prompts（共 4 个）
 | Prompt 名称 | 用途 |
@@ -146,9 +150,16 @@ uv run ftnuaa-cli terms                            # 列出学期
 uv run ftnuaa-cli courses                          # 列出当前学期课程
 uv run ftnuaa-cli lessons <tecl_id>                # 列出课程全部课次
 uv run ftnuaa-cli detail <lesson_id>               # 查看单节课视角与文件大小
-uv run ftnuaa-cli download-materials <lesson_id>   # 下载字幕、AI 概要与 PPT 截图
+uv run ftnuaa-cli subtitles <lesson_id> --start-seconds 600 --end-seconds 1200
+uv run ftnuaa-cli summary <lesson_id> --format md  # 查看单节课 AI 课程概要
+uv run ftnuaa-cli ppt <lesson_id> --keyword 拉普拉斯
+uv run ftnuaa-cli resources <tecl_id>              # 分页列出课程上传附件
+uv run ftnuaa-cli download-resource <tecl_id> <resource_id>
+uv run ftnuaa-cli search <tecl_id> "卡诺图" --local-only
+uv run ftnuaa-cli export-outline <tecl_id> --week-from 1 --week-to 12
+uv run ftnuaa-cli download-materials <lesson_id>   # 下载字幕、AI 概要、PPT 截图与 lecture_notes.md
 uv run ftnuaa-cli download-video <lesson_id> --views ppt
-uv run ftnuaa-cli download-course <tecl_id> --week 13 --no-video
+uv run ftnuaa-cli download-course <tecl_id> --week 13 --no-video --include-resources
 ```
 
 ## 6. 开发与测试
