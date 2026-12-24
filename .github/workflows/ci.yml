@@ -6,6 +6,8 @@ on:
 
 jobs:
   test:
+    env:
+      UV_DEFAULT_INDEX: https://pypi.org/simple
     strategy:
       fail-fast: false
       matrix:
@@ -13,9 +15,9 @@ jobs:
         python-version: ["3.11", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --extra dev
