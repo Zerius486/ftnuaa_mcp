@@ -1,9 +1,7 @@
-"""Human-operated visible system-browser login helper using local loopback CDP.
+"""Human-operated visible system-browser and terminal URL login helpers.
 
 No headless mode, no stealth/webdriver evasion, no password handling, and no anti-bot bypass.
-The user scans QR code or signs in directly in their own visible Edge/Chrome/Chromium window,
-and once the Feitian Cloud Classroom home page loads, this helper reads the session JWT and
-cookies over 127.0.0.1 DevTools Protocol, saves them with 0600 permissions, and closes cleanly.
+The user scans QR code or signs in directly in their own visible browser window.
 """
 
 from __future__ import annotations
@@ -19,15 +17,21 @@ import subprocess
 import sys
 import time
 import webbrowser
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from websockets.sync.client import connect as ws_connect
 
-from .auth import REQUIRED_SESSION_COOKIE, decode_jwt_exp, parse_import_text, save_auth_file, save_cookie_file
+from .auth import (
+    REQUIRED_SESSION_COOKIE,
+    decode_jwt_exp,
+    parse_import_text,
+    save_auth_file,
+    save_cookie_file,
+)
 from .config import Settings
 
 LOGIN_URL = "http://ft.nuaa.edu.cn"
@@ -62,17 +66,32 @@ _STORAGE_READ_JS = """
 
 
 class LoginError(RuntimeError):
-    """Raised when visible system-browser login cannot start or fails."""
+    """Raised when login cannot start, receives invalid input, or fails."""
+
+
+def _derive_login_urls(settings: Settings) -> tuple[str, str, str, str, str]:
+    """Derive (origin_url, token_url, authorize_url, target_host, app_path_prefix) from settings.base_url."""
+    base = settings.base_url.rstrip("/")
+    parsed = urlparse(base)
+    scheme = parsed.scheme or "http"
+    host = (parsed.hostname or _TARGET_HOST).lower()
+    netloc = parsed.netloc or host
+    origin = f"{scheme}://{netloc}"
+    token_url = f"{base}/oauth2/token"
+    authorize_url = f"{base}/oauth2/authorize?json=0&returnUri={quote(token_url, safe='')}"
+    app_prefix = f"{parsed.path.rstrip('/')}-ui" if parsed.path else _APP_PATH_PREFIX
+    return origin, token_url, authorize_url, host, app_prefix
 
 
 def check_gui_available() -> None:
     """Fail fast with clear guidance on headless Linux hosts."""
     if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         raise LoginError(
-            "当前 Linux 环境未检测到图形界面（DISPLAY / WAYLAND_DISPLAY 为空），无法弹出浏览器登录窗口。\n"
+            "当前 Linux 环境未检测到图形界面（DISPLAY / WAYLAND_DISPLAY 为空），无法使用 --auto 弹出浏览器窗口。\n"
             "替代方案：\n"
-            "  1. 在有桌面的电脑上运行 `uv run ftnuaa-cli login --sync-to <ssh-host>` 登录后自动同步到本机；\n"
-            "  2. 或在浏览器导出 cookie.json / Copy as cURL 后运行 `uv run ftnuaa-cli auth import <文件或 ->`。"
+            "  1. 直接运行 `uv run ftnuaa-cli login`（不加 --auto），使用终端链接登录模式（无桌面 SSH 通用）；\n"
+            "  2. 在有桌面的电脑上运行 `uv run ftnuaa-cli login --auto --sync-to <ssh-host>` 自动同步到本机；\n"
+            "  3. 或在浏览器导出凭据后运行 `uv run ftnuaa-cli auth import <文件或 ->`。"
         )
 
 
@@ -154,7 +173,7 @@ def _cdp_call(ws: Any, msg_id: int, method: str, params: dict[str, Any] | None =
         payload["params"] = params
     ws.send(json.dumps(payload))
     while True:
-        raw = ws.recv()
+        raw = ws.recv(timeout=10)
         msg = json.loads(raw)
         if msg.get("id") == msg_id:
             if "error" in msg:
@@ -163,9 +182,19 @@ def _cdp_call(ws: Any, msg_id: int, method: str, params: dict[str, Any] | None =
             return msg.get("result") or {}
 
 
-def _is_nuaa_domain(domain: str) -> bool:
+def _is_target_or_parent_domain(domain: str, target_host: str) -> bool:
     d = domain.strip().lower().lstrip(".")
-    return d == _TARGET_HOST or d == "nuaa.edu.cn" or d.endswith(".nuaa.edu.cn")
+    h = target_host.strip().lower().lstrip(".")
+    if not d:
+        return False
+    if d == h or h.endswith(f".{d}") or d.endswith(f".{h}"):
+        return True
+    parts = h.split(".")
+    if len(parts) >= 3:
+        parent = ".".join(parts[1:])
+        if d == parent or d.endswith(f".{parent}"):
+            return True
+    return False
 
 
 def _convert_cdp_cookie(raw: dict[str, Any]) -> dict[str, Any]:
@@ -182,7 +211,7 @@ def _convert_cdp_cookie(raw: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
-def _extract_from_page(page_ws_url: str) -> tuple[str, str, list[dict[str, Any]]]:
+def _extract_from_page(page_ws_url: str, target_host: str = _TARGET_HOST) -> tuple[str, str, list[dict[str, Any]]]:
     with ws_connect(
         page_ws_url,
         proxy=None,
@@ -205,19 +234,21 @@ def _extract_from_page(page_ws_url: str) -> tuple[str, str, list[dict[str, Any]]
         cookies = [
             _convert_cdp_cookie(c)
             for c in raw_cookies
-            if isinstance(c, dict) and _is_nuaa_domain(str(c.get("domain") or "")) and str(c.get("name") or "").strip()
+            if isinstance(c, dict)
+            and _is_target_or_parent_domain(str(c.get("domain") or ""), target_host)
+            and str(c.get("name") or "").strip()
         ]
         return jwt_token, refresh_token, cookies
 
 
-def _is_logged_in_app_url(url: str) -> bool:
+def _is_logged_in_app_url(url: str, target_host: str = _TARGET_HOST, app_prefix: str = _APP_PATH_PREFIX) -> bool:
     if not url:
         return False
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if host != _TARGET_HOST:
+    if host != target_host.lower():
         return False
-    if not parsed.path.startswith(_APP_PATH_PREFIX):
+    if not parsed.path.startswith(app_prefix):
         return False
     frag = (parsed.fragment or "").lower()
     if frag.startswith("/login") or frag.startswith("/pwdlogin"):
@@ -238,7 +269,7 @@ def _close_browser_cdp(browser_ws_url: str) -> None:
 def _format_exp(exp: float | None) -> str | None:
     if exp is None:
         return None
-    return datetime.fromtimestamp(exp, tz=timezone.utc).astimezone().isoformat()
+    return datetime.fromtimestamp(exp, tz=UTC).astimezone().isoformat()
 
 
 def browser_login(
@@ -253,6 +284,7 @@ def browser_login(
     """Open the user's visible Edge/Chrome window for manual login and save local credentials."""
     check_gui_available()
     exe = find_chromium_browser(browser_path)
+    origin_url, _token_url, _auth_url, target_host, app_prefix = _derive_login_urls(settings)
 
     prof = (profile_dir or (settings.project_root / ".ftnuaa" / "browser_profile")).expanduser().resolve()
     prof.mkdir(parents=True, exist_ok=True)
@@ -267,7 +299,7 @@ def browser_login(
         "--no-first-run",
         "--no-default-browser-check",
         "--new-window",
-        LOGIN_URL,
+        origin_url,
     ]
 
     if out is not None:
@@ -291,7 +323,6 @@ def browser_login(
 
     try:
         with httpx.Client(trust_env=False, timeout=5.0) as local_http:
-            # Wait for DevTools HTTP endpoint to come up
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     raise LoginError("浏览器窗口已提前关闭，登录未完成。")
@@ -321,10 +352,10 @@ def browser_login(
                         continue
                     t_url = str(target.get("url") or "")
                     ws_url = str(target.get("webSocketDebuggerUrl") or "")
-                    if not ws_url or not _is_logged_in_app_url(t_url):
+                    if not ws_url or not _is_logged_in_app_url(t_url, target_host=target_host, app_prefix=app_prefix):
                         continue
                     try:
-                        cur_jwt, cur_refresh, cur_cookies = _extract_from_page(ws_url)
+                        cur_jwt, cur_refresh, cur_cookies = _extract_from_page(ws_url, target_host=target_host)
                     except Exception:
                         continue
                     has_session = any(c.get("name") == REQUIRED_SESSION_COOKIE for c in cur_cookies)
@@ -375,22 +406,40 @@ def browser_login(
     }
 
 
+def _line_has_continuation(line: str) -> bool:
+    s = line.rstrip("\r\n").rstrip()
+    return s.endswith("\\") or s.endswith("^") or s.endswith("`")
+
+
+def _looks_like_netscape_line(line: str) -> bool:
+    stripped = line.strip()
+    if stripped.startswith("#"):
+        return True
+    return "\t" in stripped and len(stripped.split("\t")) >= 7
+
+
 def _looks_multiline(first_line: str) -> bool:
     s = first_line.strip()
     if not s:
         return False
     if s[0] in "{[#":
         return True
-    if re.match(r"^(?:curl(?:\.exe)?|Invoke-WebRequest)\b", s, re.IGNORECASE):
+    if _looks_like_netscape_line(first_line):
+        return True
+    if _line_has_continuation(first_line):
+        return True
+    if re.search(r"\bInvoke-WebRequest\b", s, re.IGNORECASE):
         return True
     return False
 
 
 def read_pasted_credential(inp: Any = None, out: Any = None) -> dict[str, Any]:
-    """Read a pasted credential from stdin, returning immediately when a valid single-line payload completes."""
+    """Read a pasted credential from stdin without truncating multi-line cURL/IWR/Netscape payloads."""
     stream = sys.stdin if inp is None else inp
     lines: list[str] = []
     first_nonempty = ""
+    multiline_mode = False
+    netscape_mode = False
     last_error = ""
 
     while True:
@@ -404,14 +453,37 @@ def read_pasted_credential(inp: Any = None, out: Any = None) -> dict[str, Any]:
             continue
         if not first_nonempty:
             first_nonempty = stripped
+            multiline_mode = _looks_multiline(line)
+            netscape_mode = _looks_like_netscape_line(line)
         lines.append(line)
-        buf = "".join(lines)
+
+        if _line_has_continuation(line):
+            multiline_mode = True
+            continue
+        if netscape_mode:
+            # Always accumulate all lines of Netscape cookies.txt until blank line / EOF.
+            continue
+        if multiline_mode and (
+            first_nonempty.startswith("{")
+            or first_nonempty.startswith("[")
+            or re.match(r"^curl(?:\.exe)?\b", first_nonempty, re.IGNORECASE)
+            or re.search(r"\bInvoke-WebRequest\b", first_nonempty, re.IGNORECASE)
+        ):
+            # Only return early on complete JSON objects/arrays or curl without continuation.
+            if first_nonempty[0] in "{[":
+                try:
+                    return parse_import_text("".join(lines))
+                except ValueError as exc:
+                    last_error = str(exc)
+                    continue
+            # For curl/IWR, wait until blank line / EOF unless single line has no continuation.
+            continue
+
         try:
-            return parse_import_text(buf)
+            return parse_import_text("".join(lines))
         except ValueError as exc:
             last_error = str(exc)
-            if not _looks_multiline(first_nonempty):
-                # Give one chance for wrapped lines only if it looks like a multi-line structure.
+            if not multiline_mode:
                 raise LoginError(last_error) from exc
 
     if not lines:
@@ -432,20 +504,21 @@ def terminal_url_login(
 ) -> dict[str, Any]:
     """Google-CLI-style terminal URL login flow that works on both headless SSH and desktop hosts."""
     target_out = sys.stderr if out is None else out
+    _origin_url, token_url, authorize_url, _host, _prefix = _derive_login_urls(settings)
     print("", file=target_out, flush=True)
     print("请在浏览器中打开以下链接完成南航统一身份认证（建议勾选「7天免登录」）：", file=target_out, flush=True)
     print("", file=target_out, flush=True)
-    print(f"  {TERMINAL_LOGIN_URL}", file=target_out, flush=True)
+    print(f"  {authorize_url}", file=target_out, flush=True)
     print("", file=target_out, flush=True)
     print("若登录后停留在飞天云课堂首页而未显示 JSON，请再打开：", file=target_out, flush=True)
-    print(f"  {TOKEN_PAGE_URL}", file=target_out, flush=True)
+    print(f"  {token_url}", file=target_out, flush=True)
     print("", file=target_out, flush=True)
     print("看到返回的 JSON 页面后，按 Ctrl+A 全选、Ctrl+C 复制，粘贴到下方并回车", file=target_out, flush=True)
-    print("（也兼容 Copy as cURL、cookie.json、cookies.txt 或裸 jwt-token）：", file=target_out, flush=True)
+    print("（也兼容 Copy as cURL、Copy as PowerShell、cookie.json、cookies.txt 或裸 jwt-token）：", file=target_out, flush=True)
 
     if open_browser:
         try:
-            opened = webbrowser.open(TERMINAL_LOGIN_URL)
+            opened = webbrowser.open(authorize_url)
             if opened:
                 print("（已尝试用默认浏览器打开登录链接）", file=target_out, flush=True)
         except Exception:
@@ -490,8 +563,8 @@ def sync_credentials_over_ssh(host_spec: str, files: list[Path]) -> dict[str, An
     else:
         host, remote_dir = spec, "~/projects/ftnuaa_mcp"
     host = host.strip()
-    if not host:
-        raise LoginError(f"无效的 --sync-to 目标: {host_spec!r}")
+    if not host or host.startswith("-"):
+        raise LoginError(f"无效的 --sync-to 主机名: {host_spec!r}")
 
     synced: list[str] = []
     for local_path in files:
@@ -509,10 +582,19 @@ def sync_credentials_over_ssh(host_spec: str, files: list[Path]) -> dict[str, An
         remote_cmd = (
             f"umask 077 && mkdir -p {dir_expr} && "
             f"tmp={dir_expr}/{shlex.quote(remote_name)}.$$.tmp && "
-            f"cat > \"$tmp\" && chmod 600 \"$tmp\" && "
-            f"mv \"$tmp\" {dir_expr}/{shlex.quote(remote_name)}"
+            f'cat > "$tmp" && chmod 600 "$tmp" && '
+            f'mv "$tmp" {dir_expr}/{shlex.quote(remote_name)}'
         )
-        proc = subprocess.run(["ssh", host, remote_cmd], input=raw, capture_output=True, check=False)
+        try:
+            proc = subprocess.run(
+                ["ssh", "-o", "ConnectTimeout=15", "--", host, remote_cmd],
+                input=raw,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise LoginError(f"通过 SSH 同步 {remote_name} 到 {host} 超时。") from exc
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise LoginError(f"通过 SSH 同步 {remote_name} 到 {host} 失败: {err[:300]}")

@@ -366,7 +366,7 @@ def test_terminal_url_login_end_to_end(tmp_path: Path) -> None:
         assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
 
 
-def test_cli_login_flags() -> None:
+def test_cli_login_flags_and_dsh_config() -> None:
     parser = build_parser()
     a_default = parser.parse_args(["login"])
     assert a_default.auto is False and a_default.open is False
@@ -374,3 +374,58 @@ def test_cli_login_flags() -> None:
     assert a_open.open is True and a_open.auto is False
     a_auto = parser.parse_args(["login", "--auto", "--keep-open"])
     assert a_auto.auto is True and a_auto.keep_open is True
+
+    dsh_cfg = render_client_config("dsh")
+    assert "mcp-ftnuaa-mcp" in dsh_cfg
+    assert "toolCallTimeoutMs: 600000" in dsh_cfg
+    assert "FTNUAA_DOWNLOAD_DIR" in dsh_cfg
+
+    ag_cfg = json.loads(render_client_config("antigravity"))
+    assert "FTNUAA_DOWNLOAD_DIR" in ag_cfg["mcpServers"]["ftnuaa_mcp"]["env"]
+
+
+def test_read_pasted_multiline_curl_and_headerless_netscape() -> None:
+    tok = _make_jwt(time.time() + 3600)
+    # Multi-line curl where line 1 already contains a Cookie header and line 2 holds jwt-token
+    curl_two_lines = (
+        "curl 'http://ft.nuaa.edu.cn/jy-application-resourcemanage/v1/currentuser' -b 'jy-application-resourcemanage=RM' \\\n"
+        f"  -H 'jwt-token: {tok}'\n"
+    )
+    res_curl = bl.read_pasted_credential(inp=io.StringIO(curl_two_lines))
+    assert res_curl["detected_format"] == "curl"
+    assert res_curl["jwt_token"] == tok
+    assert res_curl["cookies"][0]["value"] == "RM"
+
+    # Headerless Netscape cookies.txt with 2 lines must NOT stop at line 1
+    ns_headerless = (
+        "ft.nuaa.edu.cn\tFALSE\t/jy-application-resourcemanage/\tFALSE\t0\tjy-application-resourcemanage\tRM2\n"
+        ".nuaa.edu.cn\tTRUE\t/\tFALSE\t0\tiPlanetDirectoryPro\tSSO2\n"
+    )
+    res_ns = bl.read_pasted_credential(inp=io.StringIO(ns_headerless))
+    assert res_ns["detected_format"] == "netscape_cookies"
+    assert {c["name"] for c in res_ns["cookies"]} == {"jy-application-resourcemanage", "iPlanetDirectoryPro"}
+
+
+def test_sync_ssh_rejects_option_injection_and_uses_dashdash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cred = tmp_path / "auth.json"
+    cred.write_text('{"jwt_token": "x"}', encoding="utf-8")
+
+    with pytest.raises(bl.LoginError, match="无效"):
+        bl.sync_credentials_over_ssh("-oProxyCommand=bad", [cred])
+
+    seen_cmds: list[list[str]] = []
+
+    class DummyCompleted:
+        returncode = 0
+        stderr = b""
+
+    def fake_run(cmd: list[str], **kwargs: object) -> DummyCompleted:
+        seen_cmds.append(cmd)
+        assert kwargs.get("timeout") == 30
+        return DummyCompleted()
+
+    monkeypatch.setattr(bl.subprocess, "run", fake_run)
+    res = bl.sync_credentials_over_ssh("myhost", [cred])
+    assert res["synced"] == ["myhost:~/projects/ftnuaa_mcp/auth.json"]
+    assert "--" in seen_cmds[0]
+    assert seen_cmds[0][seen_cmds[0].index("--") + 1] == "myhost"

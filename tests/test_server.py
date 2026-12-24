@@ -1,9 +1,10 @@
-"""Unit tests for FastMCP tool registration and offline health_check."""
+"""Unit tests for FastMCP tool registration, prompts, and offline health_check."""
 
 from __future__ import annotations
 
 import asyncio
 
+from ftnuaa_mcp import __version__
 from ftnuaa_mcp.server import health_check, mcp
 
 EXPECTED_TOOLS = {
@@ -21,17 +22,34 @@ EXPECTED_TOOLS = {
     "download_course_replays",
 }
 
+EXPECTED_PROMPTS = {
+    "review_lesson",
+    "exam_cram_outline",
+    "sync_course_replays",
+    "find_topic_in_course",
+}
 
-def test_all_12_tools_registered() -> None:
+
+def test_all_12_tools_and_4_prompts_registered() -> None:
     tools = asyncio.run(mcp.list_tools())
     names = {t.name for t in tools}
     assert len(names) == 12
     assert names == EXPECTED_TOOLS
+    # Ensure arbitrary output_dir is NOT exposed on MCP download tools
+    for tool in tools:
+        if tool.name.startswith("download_"):
+            assert "output_dir" not in tool.inputSchema.get("properties", {})
+
+    prompts = asyncio.run(mcp.list_prompts())
+    assert {p.name for p in prompts} == EXPECTED_PROMPTS
 
 
 def test_offline_health_check_never_leaks_secrets() -> None:
-    res = health_check(check_online=False)
+    res = asyncio.run(health_check(check_online=False))
     assert res["ok"] is True
+    assert res["service"] == "ftnuaa_mcp"
+    assert res["version"] == __version__
     assert "local" in res
     assert "online" not in res
+    assert "credentials_status" in res["local"]
     assert "value" not in str(res["local"]).lower()

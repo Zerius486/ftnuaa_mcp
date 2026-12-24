@@ -1,14 +1,28 @@
-"""Strictly read-only HTTP client for NUAA Feitian Cloud Classroom APIs."""
+"""Strictly read-only async HTTP client for NUAA Feitian Cloud Classroom APIs."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
-from .auth import AuthenticationError, TokenManager
-from .config import Settings
+from .auth import TokenManager
+from .config import Settings, validate_url
+from .errors import (
+    AUTH_EXPIRED,
+    HTTP_ERROR,
+    NETWORK_ERROR,
+    PARSE_FAILED,
+    UNSAFE_OPERATION,
+    FtnuaaAntiBotError,
+    FtnuaaAPIError,
+    FtnuaaAuthError,
+    FtnuaaError,
+)
 
 VIEW_NUM_NAMES: dict[int, str] = {
     1: "教师1",
@@ -22,16 +36,26 @@ VIEW_NUM_NAMES: dict[int, str] = {
 
 _ZIP_MAGIC = b"PK\x03\x04"
 
+# Only explicitly audited read-only POST endpoints are permitted.
+_READONLY_POST_PATHS = frozenset(
+    {
+        "/v1/course/ai/getAiFunctionShow",
+        "/v1/resource/upload/list",
+        "/v1/course/ai/course/subtitle/export",
+    }
+)
 
-class FtnuaaAPIError(RuntimeError):
-    """Raised when an API endpoint returns an HTTP or business error."""
+_RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
+_MAX_TRANSIENT_RETRIES = 2
+
+ProgressCallback = Callable[[int, int, str], Awaitable[None]]
 
 
 def format_ms_timestamp(ms: int | float | None) -> str | None:
     if ms is None:
         return None
     try:
-        return datetime.fromtimestamp(float(ms) / 1000.0, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.fromtimestamp(float(ms) / 1000.0, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except (TypeError, ValueError, OSError):
         return None
 
@@ -53,13 +77,15 @@ def format_srt_time(ms: int | float) -> str:
 
 def render_subtitles_srt(segments: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
-    for idx, seg in enumerate(segments, start=1):
-        start = format_srt_time(seg.get("start_ms", 0))
-        end = format_srt_time(seg.get("end_ms", seg.get("start_ms", 0)))
+    seq = 1
+    for seg in segments:
         text = str(seg.get("text") or "").strip()
         if not text:
             continue
-        blocks.append(f"{idx}\n{start} --> {end}\n{text}")
+        start = format_srt_time(seg.get("start_ms", 0))
+        end = format_srt_time(seg.get("end_ms", seg.get("start_ms", 0)))
+        blocks.append(f"{seq}\n{start} --> {end}\n{text}")
+        seq += 1
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
@@ -188,70 +214,141 @@ def _is_auth_expired_json(payload: Any) -> bool:
 
 
 class FtnuaaClient:
-    """Strictly read-only API client for NUAA Feitian Cloud Classroom."""
+    """Strictly read-only async API client for NUAA Feitian Cloud Classroom."""
 
     def __init__(
         self,
         settings: Settings,
         token_manager: TokenManager | None = None,
-        transport: httpx.BaseTransport | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.settings = settings
         self.token_manager = token_manager or TokenManager(settings)
-        self._http = httpx.Client(
-            headers={"User-Agent": settings.user_agent},
-            timeout=settings.api_timeout,
-            follow_redirects=True,
-            transport=transport,
-        )
+        self._transport = transport
+        self._http: httpx.AsyncClient | None = None
+        self._last_req_ts: float = 0.0
+        self._pace_lock: asyncio.Lock | None = None
 
-    @property
-    def http(self) -> httpx.Client:
+    def get_http(self) -> httpx.AsyncClient:
+        """Lazily create and return the underlying AsyncClient (follow_redirects=False)."""
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                headers={"User-Agent": self.settings.user_agent},
+                timeout=self.settings.api_timeout,
+                follow_redirects=False,
+                transport=self._transport,
+            )
         return self._http
 
-    def close(self) -> None:
-        self._http.close()
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            await self._http.aclose()
+        self._http = None
 
-    def __enter__(self) -> FtnuaaClient:
+    async def __aenter__(self) -> FtnuaaClient:
         return self
 
-    def __exit__(self, *_: object) -> None:
-        self.close()
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
 
-    def _raw_request(
+    def _assert_readonly_request(self, method: str, path: str) -> None:
+        m = method.upper()
+        if m == "GET":
+            return
+        if m == "POST" and path in _READONLY_POST_PATHS:
+            return
+        raise FtnuaaError(
+            f"拒绝执行非白名单请求: {m} {path}",
+            code=UNSAFE_OPERATION,
+            hint="ftnuaa_mcp 严格只读，仅允许 GET 与白名单只读 POST 接口。",
+        )
+
+    async def _pace_request(self) -> None:
+        delay_s = self.settings.request_delay_ms / 1000.0
+        if delay_s <= 0:
+            return
+        try:
+            if self._pace_lock is None:
+                self._pace_lock = asyncio.Lock()
+            async with self._pace_lock:
+                elapsed = time.monotonic() - self._last_req_ts
+                if self._last_req_ts > 0 and elapsed < delay_s:
+                    await asyncio.sleep(delay_s - elapsed)
+                self._last_req_ts = time.monotonic()
+        except RuntimeError as exc:
+            if "different loop" not in str(exc):
+                raise
+            self._pace_lock = asyncio.Lock()
+            self._last_req_ts = time.monotonic()
+
+    async def _raw_request(
         self,
         method: str,
         path: str,
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
-        timeout: float | None = None,
+        req_timeout: float | None = None,
     ) -> httpx.Response:
-        url = f"{self.settings.base_url}{path}"
-        last_exc: Exception | None = None
-        for attempt in range(2):
-            token = self.token_manager.get_token(self._http)
+        self._assert_readonly_request(method, path)
+        url = validate_url(f"{self.settings.base_url}{path}", self.settings, allow_http_media=False)
+        http = self.get_http()
+
+        auth_attempt = 0
+        transient_attempt = 0
+        while True:
+            token = await self.token_manager.get_token(http)
+            await self._pace_request()
             headers = {
                 "User-Agent": self.settings.user_agent,
                 "jwt-token": token,
             }
-            resp = self._http.request(
-                method,
-                url,
-                params=params,
-                json=json_body,
-                headers=headers,
-                timeout=timeout or self.settings.api_timeout,
-            )
-            if resp.status_code == 412:
-                raise FtnuaaAPIError(f"HTTP 412 anti-bot challenge encountered on {path}.")
+            try:
+                resp = await http.request(
+                    method.upper(),
+                    url,
+                    params=params,
+                    json=json_body,
+                    headers=headers,
+                    timeout=req_timeout or self.settings.api_timeout,
+                    follow_redirects=False,
+                )
+            except httpx.RequestError as exc:
+                if transient_attempt < _MAX_TRANSIENT_RETRIES:
+                    transient_attempt += 1
+                    await asyncio.sleep(0.5 * transient_attempt)
+                    continue
+                raise FtnuaaError(
+                    f"网络请求失败或超时 ({path}): {type(exc).__name__}",
+                    code=NETWORK_ERROR,
+                    retryable=True,
+                ) from exc
 
-            if resp.status_code == 401 and attempt == 0:
-                self.token_manager.invalidate()
-                last_exc = AuthenticationError(f"HTTP 401 on {path}")
+            if resp.status_code == 412:
+                raise FtnuaaAntiBotError(f"请求 {path} 触发 HTTP 412 反机器人校验。")
+
+            if 300 <= resp.status_code < 400:
+                raise FtnuaaAuthError(
+                    f"{path} 返回重定向 HTTP {resp.status_code}（已拦截以防止 jwt-token 泄露），会话可能已失效。",
+                    code=AUTH_EXPIRED,
+                )
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES and transient_attempt < _MAX_TRANSIENT_RETRIES:
+                transient_attempt += 1
+                await asyncio.sleep(0.5 * transient_attempt)
                 continue
 
-            if resp.status_code == 200 and attempt == 0:
+            if resp.status_code == 401:
+                if auth_attempt == 0:
+                    self.token_manager.invalidate()
+                    auth_attempt += 1
+                    continue
+                raise FtnuaaAuthError(
+                    f"鉴权失败：重试刷新令牌后 {path} 仍返回 HTTP 401。",
+                    code=AUTH_EXPIRED,
+                )
+
+            if resp.status_code == 200:
                 ctype = (resp.headers.get("content-type") or "").lower()
                 if "application/json" in ctype:
                     try:
@@ -259,15 +356,18 @@ class FtnuaaClient:
                     except Exception:
                         maybe_json = None
                     if _is_auth_expired_json(maybe_json):
-                        self.token_manager.invalidate()
-                        last_exc = AuthenticationError(str(maybe_json.get("message") or "401"))
-                        continue
+                        if auth_attempt == 0:
+                            self.token_manager.invalidate()
+                            auth_attempt += 1
+                            continue
+                        msg = str(maybe_json.get("message") or "401")
+                        raise FtnuaaAuthError(
+                            f"会话已过期（{path}: {msg}）。",
+                            code=AUTH_EXPIRED,
+                        )
             return resp
-        if last_exc is not None:
-            raise last_exc
-        raise FtnuaaAPIError(f"Request failed on {path}")
 
-    def _request_json(
+    async def _request_json(
         self,
         method: str,
         path: str,
@@ -275,25 +375,36 @@ class FtnuaaClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
-        resp = self._raw_request(method, path, params=params, json_body=json_body)
+        resp = await self._raw_request(method, path, params=params, json_body=json_body)
         if resp.status_code != 200:
-            raise FtnuaaAPIError(f"{method} {path} returned HTTP {resp.status_code}: {resp.text[:200]}")
+            raise FtnuaaAPIError(
+                f"{method} {path} returned HTTP {resp.status_code}: {resp.text[:200]}",
+                code=HTTP_ERROR,
+                retryable=resp.status_code in _RETRYABLE_STATUS_CODES,
+                details={"status_code": resp.status_code},
+            )
         try:
             payload = resp.json()
         except Exception as exc:
-            raise FtnuaaAPIError(f"{method} {path} returned non-JSON response.") from exc
+            raise FtnuaaAPIError(
+                f"{method} {path} returned non-JSON response.",
+                code=PARSE_FAILED,
+            ) from exc
         if _is_auth_expired_json(payload):
-            raise AuthenticationError(
-                f"Session expired on {path}: {payload.get('message') or '401'}. Please refresh cookie.json."
+            raise FtnuaaAuthError(
+                f"会话已过期（{path}: {payload.get('message') or '401'}）。",
+                code=AUTH_EXPIRED,
             )
         if isinstance(payload, dict) and payload.get("status") not in (None, 200):
             raise FtnuaaAPIError(
-                f"{method} {path} error status={payload.get('status')}: {payload.get('message') or ''}"
+                f"{method} {path} error status={payload.get('status')}: {payload.get('message') or ''}",
+                code=HTTP_ERROR,
+                details={"api_status": payload.get("status")},
             )
         return payload
 
-    def get_current_user(self) -> dict[str, Any]:
-        payload = self._request_json("GET", "/v1/currentuser")
+    async def get_current_user(self) -> dict[str, Any]:
+        payload = await self._request_json("GET", "/v1/currentuser")
         data = payload.get("data") if isinstance(payload, dict) else {}
         if not isinstance(data, dict):
             data = {}
@@ -305,8 +416,8 @@ class FtnuaaClient:
             "roles": data.get("userRoleCode") or [],
         }
 
-    def list_terms(self) -> list[dict[str, Any]]:
-        payload = self._request_json("GET", "/v1/list/termYear", params={"page": 1, "size": 50})
+    async def list_terms(self) -> list[dict[str, Any]]:
+        payload = await self._request_json("GET", "/v1/list/termYear", params={"page": 1, "size": 50})
         raw_items = payload if isinstance(payload, list) else (payload.get("data") if isinstance(payload, dict) else [])
         terms: list[dict[str, Any]] = []
         for item in raw_items or []:
@@ -324,14 +435,14 @@ class FtnuaaClient:
             )
         return terms
 
-    def _fetch_courses_page_set(self, term_id: int | None) -> list[dict[str, Any]]:
+    async def _fetch_courses_page_set(self, term_id: int | None) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
         page_index = 1
         while True:
             params: dict[str, Any] = {"page.pageIndex": page_index, "page.pageSize": 50}
             if term_id is not None:
                 params["acteId"] = term_id
-            payload = self._request_json("GET", "/v1/group_subject_vod_list/t-1", params=params)
+            payload = await self._request_json("GET", "/v1/group_subject_vod_list/t-1", params=params)
             data = payload.get("data") if isinstance(payload, dict) else {}
             if not isinstance(data, dict):
                 break
@@ -343,25 +454,31 @@ class FtnuaaClient:
             page_index += 1
         return records
 
-    def list_courses(
+    async def list_courses(
         self,
         term_id: int | None = None,
         keyword: str = "",
         include_all_terms: bool = False,
+        progress_cb: ProgressCallback | None = None,
     ) -> list[dict[str, Any]]:
         raw_records: list[dict[str, Any]] = []
         if include_all_terms and term_id is None:
+            terms = await self.list_terms()
             seen_tecl: set[Any] = set()
-            for term in self.list_terms():
+            total_terms = max(1, len(terms))
+            for idx, term in enumerate(terms, start=1):
+                if progress_cb is not None:
+                    label = f"{term.get('academic_year') or ''}-{term.get('term_num') or ''}"
+                    await progress_cb(idx, total_terms, f"正在拉取学期课程 {idx}/{total_terms}: {label}")
                 tid = term.get("term_id")
-                for rec in self._fetch_courses_page_set(int(tid) if tid is not None else None):
+                for rec in await self._fetch_courses_page_set(int(tid) if tid is not None else None):
                     key = rec.get("teclId")
                     if key in seen_tecl:
                         continue
                     seen_tecl.add(key)
                     raw_records.append(rec)
         else:
-            raw_records = self._fetch_courses_page_set(term_id)
+            raw_records = await self._fetch_courses_page_set(term_id)
 
         kw = keyword.strip().lower()
         courses: list[dict[str, Any]] = []
@@ -399,7 +516,7 @@ class FtnuaaClient:
             courses.append(item)
         return courses
 
-    def list_course_lessons(
+    async def list_course_lessons(
         self,
         tecl_id: int,
         asc: bool = True,
@@ -417,7 +534,7 @@ class FtnuaaClient:
                 "page.orders[0].asc": asc_str,
                 "page.orders[0].field": "courBeginTime",
             }
-            payload = self._request_json("GET", "/v1/subject_vod_list_new", params=params)
+            payload = await self._request_json("GET", "/v1/subject_vod_list_new", params=params)
             data = payload.get("data") if isinstance(payload, dict) else {}
             if not isinstance(data, dict):
                 break
@@ -427,10 +544,17 @@ class FtnuaaClient:
             for rec in batch:
                 if not isinstance(rec, dict):
                     continue
-                rec_week = rec.get("weekNumber") if rec.get("weekNumber") is not None else rec.get("week")
+                rec_week_raw = rec.get("weekNumber") if rec.get("weekNumber") is not None else rec.get("week")
+                rec_week: int | str | None = rec_week_raw
+                if isinstance(rec_week_raw, str) and rec_week_raw.strip().isdigit():
+                    rec_week = int(rec_week_raw.strip())
                 has_vod = (rec.get("vodStatus") == 5) or (rec.get("vodEnable") == 1)
-                if week is not None and rec_week != week:
-                    continue
+                if week is not None:
+                    try:
+                        if rec_week is None or int(rec_week) != int(week):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
                 if only_with_vod and not has_vod:
                     continue
                 lessons.append(
@@ -460,16 +584,16 @@ class FtnuaaClient:
             page_index += 1
         return lessons
 
-    def get_lesson_detail(self, lesson_id: int, include_urls: bool = False) -> dict[str, Any]:
+    async def get_lesson_detail(self, lesson_id: int, include_urls: bool = False) -> dict[str, Any]:
         # Note: course_vod_urls_new uses `courseId`; getVodCourseVideo uses `courId`.
-        vod_payload = self._request_json("GET", "/v1/course_vod_urls_new", params={"courseId": lesson_id})
+        vod_payload = await self._request_json("GET", "/v1/course_vod_urls_new", params={"courseId": lesson_id})
         data = vod_payload.get("data") if isinstance(vod_payload, dict) else {}
         if not isinstance(data, dict):
             data = {}
 
         size_by_view: dict[int, dict[str, Any]] = {}
         try:
-            vid_payload = self._request_json("GET", "/v1/getVodCourseVideo", params={"courId": lesson_id})
+            vid_payload = await self._request_json("GET", "/v1/getVodCourseVideo", params={"courId": lesson_id})
             for item in (vid_payload.get("data") if isinstance(vid_payload, dict) else []) or []:
                 if isinstance(item, dict) and item.get("avcvViewNum") is not None:
                     size_by_view[int(item["avcvViewNum"])] = item
@@ -478,9 +602,13 @@ class FtnuaaClient:
 
         ai_features: dict[str, Any] = {}
         try:
-            ai_payload = self._request_json("POST", "/v1/course/ai/getAiFunctionShow", json_body={"courseId": lesson_id})
+            ai_payload = await self._request_json(
+                "POST",
+                "/v1/course/ai/getAiFunctionShow",
+                json_body={"courseId": lesson_id},
+            )
             ai_data = ai_payload.get("data") if isinstance(ai_payload, dict) else {}
-            if isinstance(ai_data, dict):
+            if isinstance(ai_data, dict) and ai_data:
                 ai_features = {
                     "summary": bool(ai_data.get("courseSummaryShow")),
                     "ppt": bool(ai_data.get("pptShow")),
@@ -514,7 +642,11 @@ class FtnuaaClient:
 
         teachers: list[str] = []
         if isinstance(data.get("tecList"), list):
-            teachers = [str(t.get("userName") or t.get("teacherName")) for t in data["tecList"] if isinstance(t, dict) and (t.get("userName") or t.get("teacherName"))]
+            teachers = [
+                str(t.get("userName") or t.get("teacherName"))
+                for t in data["tecList"]
+                if isinstance(t, dict) and (t.get("userName") or t.get("teacherName"))
+            ]
         elif data.get("tecName"):
             teachers = [str(data["tecName"])]
 
@@ -533,13 +665,13 @@ class FtnuaaClient:
             "views": views,
         }
 
-    def get_lesson_subtitles(
+    async def get_lesson_subtitles(
         self,
         lesson_id: int,
         keyword: str = "",
         max_segments: int = 0,
     ) -> dict[str, Any]:
-        payload = self._request_json(
+        payload = await self._request_json(
             "GET",
             "/v1/course_vod_subtitle_with_keyword",
             params={"courseId": lesson_id},
@@ -578,8 +710,8 @@ class FtnuaaClient:
             "segments": segments,
         }
 
-    def get_lesson_ai_summary(self, lesson_id: int) -> dict[str, Any]:
-        payload = self._request_json("GET", f"/v1/course/ai/textSummary/{lesson_id}")
+    async def get_lesson_ai_summary(self, lesson_id: int) -> dict[str, Any]:
+        payload = await self._request_json("GET", f"/v1/course/ai/textSummary/{lesson_id}")
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             return {
@@ -611,8 +743,8 @@ class FtnuaaClient:
             "mindmap": data.get("mindmap"),
         }
 
-    def get_lesson_ai_ppt(self, lesson_id: int, include_ocr: bool = True) -> dict[str, Any]:
-        payload = self._request_json("GET", "/v1/course/ai/ppt", params={"courseId": lesson_id})
+    async def get_lesson_ai_ppt(self, lesson_id: int, include_ocr: bool = True) -> dict[str, Any]:
+        payload = await self._request_json("GET", "/v1/course/ai/ppt", params={"courseId": lesson_id})
         data = payload.get("data") if isinstance(payload, dict) else None
         doc_list = (data.get("docList") if isinstance(data, dict) else None) or []
         if not doc_list:
@@ -641,14 +773,14 @@ class FtnuaaClient:
             "slides": slides,
         }
 
-    def list_course_resources(self, tecl_id: int, lesson_id: int | None = None) -> dict[str, Any]:
+    async def list_course_resources(self, tecl_id: int, lesson_id: int | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {
             "teclId": tecl_id,
             "page": {"pageIndex": 1, "pageSize": 100},
         }
         if lesson_id is not None:
             body["courId"] = lesson_id
-        payload = self._request_json("POST", "/v1/resource/upload/list", json_body=body)
+        payload = await self._request_json("POST", "/v1/resource/upload/list", json_body=body)
         data = payload.get("data") if isinstance(payload, dict) else {}
         items = (data.get("list") if isinstance(data, dict) else []) or []
         return {
@@ -658,28 +790,36 @@ class FtnuaaClient:
             "resources": items,
         }
 
-    def fetch_subtitle_export(self, lesson_id: int, fmt: str) -> tuple[bytes, dict[str, str]]:
-        resp = self._raw_request(
+    async def fetch_subtitle_export(self, lesson_id: int, fmt: str) -> tuple[bytes, dict[str, str]]:
+        resp = await self._raw_request(
             "POST",
             "/v1/course/ai/course/subtitle/export",
             params={"courseId": lesson_id, "format": fmt},
-            timeout=self.settings.download_timeout,
+            req_timeout=self.settings.download_timeout,
         )
         if resp.status_code != 200:
-            raise FtnuaaAPIError(f"Subtitle export returned HTTP {resp.status_code}")
+            raise FtnuaaAPIError(
+                f"Subtitle export returned HTTP {resp.status_code}",
+                code=HTTP_ERROR,
+                retryable=resp.status_code in _RETRYABLE_STATUS_CODES,
+            )
         return resp.content, {k.lower(): v for k, v in resp.headers.items()}
 
-    def fetch_summary_docx(self, lesson_id: int) -> tuple[bytes, dict[str, str]]:
-        resp = self._raw_request(
+    async def fetch_summary_docx(self, lesson_id: int) -> tuple[bytes, dict[str, str]]:
+        resp = await self._raw_request(
             "GET",
             f"/v1/course/ai/summary/export/{lesson_id}",
-            timeout=self.settings.download_timeout,
+            req_timeout=self.settings.download_timeout,
         )
         if resp.status_code != 200:
-            raise FtnuaaAPIError(f"Summary export returned HTTP {resp.status_code}")
+            raise FtnuaaAPIError(
+                f"Summary export returned HTTP {resp.status_code}",
+                code=HTTP_ERROR,
+                retryable=resp.status_code in _RETRYABLE_STATUS_CODES,
+            )
         if not resp.content.startswith(_ZIP_MAGIC):
             ctype = (resp.headers.get("content-type") or "").lower()
             if "json" in ctype or resp.content.lstrip().startswith(b"{"):
                 raise FtnuaaAPIError(f"Summary export returned error payload: {resp.text[:200]}")
-            raise FtnuaaAPIError("Summary export did not return a valid DOCX/ZIP file.")
+            raise FtnuaaAPIError("Summary export did not return a valid DOCX/ZIP file.", code=PARSE_FAILED)
         return resp.content, {k.lower(): v for k, v in resp.headers.items()}

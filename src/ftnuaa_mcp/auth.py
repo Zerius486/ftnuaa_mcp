@@ -1,13 +1,15 @@
-"""Credential loading, cookie path filtering, and JWT lifecycle management."""
+"""Credential loading, import parsing, cookie filtering, and async JWT lifecycle."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
 import re
+import stat
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -15,13 +17,14 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import Settings
+from .errors import AUTH_EXPIRED, AUTH_MISSING, FtnuaaAntiBotError, FtnuaaAuthError
 
 REQUIRED_SESSION_COOKIE = "jy-application-resourcemanage"
 _EXPIRY_BUFFER_SECONDS = 300.0
+_EXPIRING_SOON_SECONDS = 7200.0
 
-
-class AuthenticationError(RuntimeError):
-    """Raised when local credentials are missing, expired, or rejected."""
+# Backward-compatible alias
+AuthenticationError = FtnuaaAuthError
 
 
 def decode_jwt_exp(token: str) -> float | None:
@@ -55,29 +58,24 @@ def _is_token_fresh(token: str, now: float | None = None) -> bool:
 def _format_ts(ts: float | None) -> str | None:
     if ts is None:
         return None
-    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat()
-
-
-def parse_cookie_header_string(raw: str, default_domain: str = "ft.nuaa.edu.cn") -> list[dict[str, Any]]:
-    cookies: list[dict[str, Any]] = []
-    for part in raw.split(";"):
-        chunk = part.strip()
-        if not chunk or "=" not in chunk:
-            continue
-        name, value = chunk.split("=", 1)
-        name = name.strip()
-        value = value.strip()
-        if name:
-            cookies.append({"name": name, "value": value, "domain": default_domain, "path": "/"})
-    return cookies
+    return datetime.fromtimestamp(ts, tz=UTC).astimezone().isoformat()
 
 
 def _atomic_write_text(path: Path, text: str) -> Path:
+    """Atomically write text file with restrictive 0600 permissions created upfront on POSIX."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp_path.write_text(text, encoding="utf-8")
     if os.name == "posix":
-        os.chmod(tmp_path, 0o600)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(tmp_path, 0o600)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    else:
+        tmp_path.write_text(text, encoding="utf-8")
     os.replace(tmp_path, path)
     return path
 
@@ -111,6 +109,21 @@ def save_cookie_file(path: Path, cookies: list[dict[str, Any]]) -> Path:
     return _atomic_write_text(path, json.dumps(normalized, ensure_ascii=False, indent=2) + "\n")
 
 
+def parse_cookie_header_string(raw: str, default_domain: str = "ft.nuaa.edu.cn") -> list[dict[str, Any]]:
+    cookies: list[dict[str, Any]] = []
+    for part in raw.split(";"):
+        chunk = part.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        name, value = chunk.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if name:
+            cpath = "/jy-application-resourcemanage/" if name == REQUIRED_SESSION_COOKIE else "/"
+            cookies.append({"name": name, "value": value, "domain": default_domain, "path": cpath})
+    return cookies
+
+
 def _looks_like_jwt(text: str) -> bool:
     candidate = text.strip()
     if not candidate or any(ch.isspace() for ch in candidate):
@@ -128,18 +141,15 @@ def _looks_like_jwt(text: str) -> bool:
 
 def _parse_curl_command(text: str) -> tuple[str, list[dict[str, Any]]]:
     """Extract jwt-token header and cookies from bash/zsh/PowerShell/cmd Copy-as-cURL."""
-    # Unescape line continuations and caret escapes used by bash/cmd/PowerShell
     cleaned = re.sub(r"\\\r?\n", " ", text)
     cleaned = re.sub(r"`\r?\n", " ", cleaned)
     cleaned = re.sub(r"\^\r?\n", " ", cleaned)
     cleaned = cleaned.replace('^"', '"').replace("^'", "'")
-    # Convert PowerShell backtick-escaped quotes if present
     cleaned = cleaned.replace('`"', '"')
 
     jwt_token = ""
     cookie_parts: list[str] = []
 
-    # Match -H / --header with quoted value (single or double quotes)
     for m in re.finditer(r"(?:-H|--header)\s+(?:'([^']*)'|\"([^\"]*)\")", cleaned):
         hdr = m.group(1) if m.group(1) is not None else m.group(2)
         if ":" not in hdr:
@@ -152,7 +162,6 @@ def _parse_curl_command(text: str) -> tuple[str, list[dict[str, Any]]]:
         elif k_low == "cookie" and v:
             cookie_parts.append(v)
 
-    # Match -b / --cookie
     for m in re.finditer(r"(?:-b|--cookie)\s+(?:'([^']*)'|\"([^\"]*)\"|([^\s]+))", cleaned):
         val = next((g for g in m.groups() if g is not None), "").strip()
         if val:
@@ -162,12 +171,56 @@ def _parse_curl_command(text: str) -> tuple[str, list[dict[str, Any]]]:
     seen: set[str] = set()
     for raw_hdr in cookie_parts:
         for c in parse_cookie_header_string(raw_hdr, default_domain="ft.nuaa.edu.cn"):
-            # Path hint for the known session cookie
-            if c["name"] == REQUIRED_SESSION_COOKIE:
-                c["path"] = "/jy-application-resourcemanage/"
             if c["name"] not in seen:
                 seen.add(c["name"])
                 cookies.append(c)
+
+    return jwt_token, cookies
+
+
+def _parse_powershell_iwr(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Extract jwt-token and cookies from DevTools PowerShell Invoke-WebRequest output."""
+    jwt_token = ""
+    cookie_parts: list[str] = []
+    cookies: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    # Match -Headers @{ "jwt-token"="..."; "Cookie"="..." }
+    for block_match in re.finditer(r"-Headers\s+@\{([^}]*)\}", text, re.IGNORECASE | re.DOTALL):
+        body = block_match.group(1)
+        for kv in re.finditer(
+            r"""(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+            body,
+        ):
+            key = (kv.group(1) or kv.group(2) or kv.group(3) or "").strip().lower()
+            val = kv.group(4) if kv.group(4) is not None else (kv.group(5) or "")
+            val = val.strip()
+            if key == "jwt-token" and val:
+                jwt_token = val
+            elif key == "cookie" and val:
+                cookie_parts.append(val)
+
+    for raw_hdr in cookie_parts:
+        for c in parse_cookie_header_string(raw_hdr, default_domain="ft.nuaa.edu.cn"):
+            if c["name"] not in seen:
+                seen.add(c["name"])
+                cookies.append(c)
+
+    # Match $session.Cookies.Add((New-Object System.Net.Cookie("name", "value", "/path", "domain")))
+    for cm in re.finditer(
+        r"""System\.Net\.Cookie\(\s*["']([^"']+)["']\s*,\s*["']([^"']*)["'](?:\s*,\s*["']([^"']*)["'])?(?:\s*,\s*["']([^"']*)["'])?\s*\)""",
+        text,
+        re.IGNORECASE,
+    ):
+        name = cm.group(1).strip()
+        value = cm.group(2)
+        cpath = (cm.group(3) or "").strip() or (
+            "/jy-application-resourcemanage/" if name == REQUIRED_SESSION_COOKIE else "/"
+        )
+        domain = (cm.group(4) or "").strip() or "ft.nuaa.edu.cn"
+        if name and name not in seen:
+            seen.add(name)
+            cookies.append({"name": name, "value": value, "domain": domain, "path": cpath})
 
     return jwt_token, cookies
 
@@ -211,13 +264,25 @@ def _parse_cookies_from_text(text: str) -> list[dict[str, Any]]:
 
 
 def parse_import_text(raw: str) -> dict[str, Any]:
-    """Parse credentials from cURL, auth.json, Cookie-Editor JSON, Netscape cookies.txt, JWT, or Cookie header."""
+    """Parse credentials from cURL, PowerShell IWR, auth.json, /oauth2/token JSON, cookie JSON, cookies.txt, JWT, or Cookie header."""
     stripped = (raw or "").strip()
     if not stripped:
         raise ValueError("导入内容为空。")
 
-    # 1. Copy as cURL (bash / zsh / PowerShell / cmd)
-    if re.match(r"^(?:curl(?:\.exe)?|Invoke-WebRequest)\b", stripped, re.IGNORECASE):
+    # 1a. PowerShell Invoke-WebRequest (Copy as PowerShell)
+    if re.search(r"\bInvoke-WebRequest\b", stripped, re.IGNORECASE):
+        jwt_token, cookies = _parse_powershell_iwr(stripped)
+        if not jwt_token and not cookies:
+            raise ValueError("未能从 PowerShell Invoke-WebRequest 中识别出 jwt-token 或 Cookie。")
+        return {
+            "detected_format": "powershell",
+            "jwt_token": jwt_token,
+            "refresh_token": "",
+            "cookies": cookies,
+        }
+
+    # 1b. Copy as cURL (bash / zsh / PowerShell curl.exe / cmd)
+    if re.match(r"^curl(?:\.exe)?\b", stripped, re.IGNORECASE):
         jwt_token, cookies = _parse_curl_command(stripped)
         if not jwt_token and not cookies:
             raise ValueError("未能从 cURL 命令中识别出 jwt-token 或 Cookie。")
@@ -228,7 +293,7 @@ def parse_import_text(raw: str) -> dict[str, Any]:
             "cookies": cookies,
         }
 
-    # 2 & 3. JSON formats (auth.json / Cookie-Editor list / {"cookies": [...]} / dict)
+    # 2 & 3. JSON formats (auth.json / /oauth2/token / Cookie-Editor list / {"cookies": [...]} / dict)
     if stripped[0] in "[{":
         try:
             data = json.loads(stripped)
@@ -350,9 +415,6 @@ def parse_import_text(raw: str) -> dict[str, Any]:
         hdr = hdr.split(":", 1)[1].strip()
     if "=" in hdr and "\n" not in hdr:
         cookies = parse_cookie_header_string(hdr, default_domain="ft.nuaa.edu.cn")
-        for c in cookies:
-            if c["name"] == REQUIRED_SESSION_COOKIE:
-                c["path"] = "/jy-application-resourcemanage/"
         if cookies:
             return {
                 "detected_format": "cookie_header",
@@ -362,7 +424,7 @@ def parse_import_text(raw: str) -> dict[str, Any]:
             }
 
     raise ValueError(
-        "无法识别凭据格式。支持：Copy as cURL、auth.json、Cookie-Editor JSON、Netscape cookies.txt、裸 JWT 或 Cookie Header。"
+        "无法识别凭据格式。支持：/oauth2/token JSON、Copy as cURL、Copy as PowerShell、auth.json、Cookie-Editor JSON、Netscape cookies.txt、裸 JWT 或 Cookie Header。"
     )
 
 
@@ -395,7 +457,6 @@ def load_cookies(path: Path) -> list[dict[str, Any]]:
                 )
             return result
         if isinstance(data, dict):
-            # Support nested {"cookies": [...]} just in case
             if isinstance(data.get("cookies"), list):
                 return [
                     {
@@ -439,6 +500,11 @@ def _path_matches(cookie_path: str, req_path: str) -> bool:
     return rp[len(cp) : len(cp) + 1] == "/"
 
 
+def _is_cookie_expired(cookie: dict[str, Any], now: float) -> bool:
+    exp = cookie.get("expirationDate")
+    return isinstance(exp, (int, float)) and exp > 0 and exp < now
+
+
 def build_cookie_header(cookies: list[dict[str, Any]], host: str, path: str, now: float | None = None) -> str:
     """Filter cookies by domain, path prefix, and expiry, returning a Cookie header string."""
     current = time.time() if now is None else now
@@ -451,8 +517,7 @@ def build_cookie_header(cookies: list[dict[str, Any]], host: str, path: str, now
             continue
         if not _path_matches(str(c.get("path") or "/"), path):
             continue
-        exp = c.get("expirationDate")
-        if isinstance(exp, (int, float)) and exp > 0 and exp < current:
+        if _is_cookie_expired(c, current):
             continue
         pairs.append(f"{name}={c.get('value', '')}")
     return "; ".join(pairs)
@@ -474,8 +539,20 @@ def _load_auth_file_token(path: Path) -> str:
     return ""
 
 
+def _check_file_perm_warning(path: Path) -> str | None:
+    if os.name != "posix" or not path.is_file():
+        return None
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return None
+    if mode & 0o077:
+        return f"{path.name} 权限过宽 ({oct(mode)})，建议执行 chmod 600 {path.name}"
+    return None
+
+
 class TokenManager:
-    """Manages hot-reloaded local credentials and exchanges cookies for JWT tokens."""
+    """Manages hot-reloaded local credentials and exchanges cookies for JWT tokens asynchronously."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -485,6 +562,13 @@ class TokenManager:
         self._auth_mtime_ns: int | None = None
         self._cookie_mtime_ns: int | None = None
         self._force_cookie_refresh: bool = False
+        self._lock: asyncio.Lock | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        # Lazily bind lock to the active event loop (safe across asyncio.run() calls).
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     def _refresh_file_discovery(self) -> tuple[Path | None, Path | None]:
         auth_file = self.settings.auth_file
@@ -518,9 +602,9 @@ class TokenManager:
             self._auth_mtime_ns = cur_auth_mtime
             self._cookie_mtime_ns = cur_cookie_mtime
 
-    def _exchange_cookie_for_jwt(
+    async def _exchange_cookie_for_jwt(
         self,
-        http_client: httpx.Client,
+        http_client: httpx.AsyncClient,
         cookies: list[dict[str, Any]],
         source_label: str,
     ) -> tuple[str, float]:
@@ -528,12 +612,13 @@ class TokenManager:
         parsed = urlparse(token_url)
         cookie_hdr = build_cookie_header(cookies, parsed.hostname or "", parsed.path or "/")
         if not cookie_hdr:
-            raise AuthenticationError(
-                f"No matching cookies for {parsed.hostname}{parsed.path} in {source_label}. "
-                f"Ensure `{REQUIRED_SESSION_COOKIE}` (Path=/jy-application-resourcemanage/) is exported."
+            raise FtnuaaAuthError(
+                f"在 {source_label} 中未找到匹配 {parsed.hostname}{parsed.path} 的有效未过期 Cookie。",
+                code=AUTH_EXPIRED,
+                hint="请运行 uv run ftnuaa-cli login 重新登录，或导入包含 jy-application-resourcemanage 的最新 cookie.json。",
             )
 
-        resp = http_client.get(
+        resp = await http_client.get(
             token_url,
             headers={
                 "User-Agent": self.settings.user_agent,
@@ -541,31 +626,44 @@ class TokenManager:
                 "Accept": "application/json",
             },
             timeout=self.settings.api_timeout,
+            follow_redirects=False,
         )
         if resp.status_code == 412:
-            raise AuthenticationError(
-                "Received HTTP 412 anti-bot challenge on /oauth2/token. "
-                "Refresh credentials manually in a browser."
+            raise FtnuaaAntiBotError(
+                "请求 /oauth2/token 触发 HTTP 412 反机器人校验。",
+            )
+        if 300 <= resp.status_code < 400:
+            raise FtnuaaAuthError(
+                f"/oauth2/token 返回重定向 HTTP {resp.status_code}，会话可能已失效。",
+                code=AUTH_EXPIRED,
             )
         if resp.status_code != 200:
-            raise AuthenticationError(f"/oauth2/token returned HTTP {resp.status_code}.")
+            raise FtnuaaAuthError(
+                f"/oauth2/token 返回异常 HTTP {resp.status_code}。",
+                code=AUTH_EXPIRED,
+            )
 
         try:
             payload = resp.json()
         except Exception as exc:
-            raise AuthenticationError("/oauth2/token returned non-JSON response.") from exc
+            raise FtnuaaAuthError(
+                "/oauth2/token 返回了非 JSON 响应。",
+                code=AUTH_EXPIRED,
+            ) from exc
 
         if not isinstance(payload, dict):
-            raise AuthenticationError("/oauth2/token returned unexpected JSON payload.")
+            raise FtnuaaAuthError(
+                "/oauth2/token 返回了异常 JSON 结构。",
+                code=AUTH_EXPIRED,
+            )
 
         status_code = payload.get("status")
         msg = str(payload.get("message") or "")
         if status_code == 401 or "未登录" in msg or "已过期" in msg:
-            raise AuthenticationError(
-                f"Cookie session expired or invalid ({msg or '401'}). "
-                "Please log in to ft.nuaa.edu.cn in your browser, open "
-                "http://ft.nuaa.edu.cn/jy-application-resourcemanage/authority/me, "
-                "and re-export cookie.json."
+            raise FtnuaaAuthError(
+                f"Cookie 会话已失效 ({msg or '401'})。",
+                code=AUTH_EXPIRED,
+                hint="请运行 uv run ftnuaa-cli login 重新登录，或刷新本地 cookie.json。",
             )
 
         result = payload.get("result")
@@ -581,7 +679,10 @@ class TokenManager:
             jwt_token = str(payload["data"]["jwt_token"] or "").strip()
 
         if not jwt_token:
-            raise AuthenticationError("Could not extract jwt_token from /oauth2/token response.")
+            raise FtnuaaAuthError(
+                "未能从 /oauth2/token 响应中提取 jwt_token。",
+                code=AUTH_EXPIRED,
+            )
 
         now = time.time()
         fallback_exp = now + expires_in
@@ -589,8 +690,21 @@ class TokenManager:
         expires_at = min(jwt_exp, fallback_exp) if jwt_exp is not None else fallback_exp
         return jwt_token, expires_at
 
-    def get_token(self, http_client: httpx.Client) -> str:
+    async def get_token(self, http_client: httpx.AsyncClient) -> str:
         """Return a valid JWT token from memory cache, env/auth.json, or cookie exchange."""
+        try:
+            lock = self._get_lock()
+            async with lock:
+                return await self._get_token_locked(http_client)
+        except RuntimeError as exc:
+            # Handle asyncio.Lock bound to a closed previous event loop (e.g. multiple asyncio.run() calls).
+            if "different loop" not in str(exc):
+                raise
+            self._lock = asyncio.Lock()
+            async with self._lock:
+                return await self._get_token_locked(http_client)
+
+    async def _get_token_locked(self, http_client: httpx.AsyncClient) -> str:
         auth_file, cookie_file = self._refresh_file_discovery()
         self._check_mtime_reload(auth_file, cookie_file)
 
@@ -602,6 +716,8 @@ class TokenManager:
         ):
             return self._cached_token
 
+        saw_expired_jwt = False
+
         # 1. Explicit env JWT token (unless invalidated once)
         if self.settings.jwt_token_env and not self._force_cookie_refresh:
             tok = self.settings.jwt_token_env
@@ -610,18 +726,24 @@ class TokenManager:
                 self._cached_expires_at = decode_jwt_exp(tok) or (now + 3600.0)
                 self._cached_source = "env:FTNUAA_JWT_TOKEN"
                 return tok
+            saw_expired_jwt = True
 
         # 2. auth.json file (unless invalidated once)
         if auth_file and auth_file.is_file() and not self._force_cookie_refresh:
             try:
                 tok = _load_auth_file_token(auth_file)
             except Exception as exc:
-                raise AuthenticationError(f"Failed to parse {auth_file}: {exc}") from exc
+                raise FtnuaaAuthError(
+                    f"解析 {auth_file.name} 失败: {exc}",
+                    code=AUTH_EXPIRED,
+                ) from exc
             if _is_token_fresh(tok, now):
                 self._cached_token = tok
                 self._cached_expires_at = decode_jwt_exp(tok) or (now + 3600.0)
                 self._cached_source = f"file:{auth_file}"
                 return tok
+            if tok:
+                saw_expired_jwt = True
 
         # 3. Cookie env string or cookie file
         self._force_cookie_refresh = False
@@ -630,7 +752,7 @@ class TokenManager:
 
         if self.settings.cookie_env:
             cookies = parse_cookie_header_string(self.settings.cookie_env, default_domain=default_host)
-            tok, expires_at = self._exchange_cookie_for_jwt(http_client, cookies, "env:FTNUAA_COOKIE")
+            tok, expires_at = await self._exchange_cookie_for_jwt(http_client, cookies, "env:FTNUAA_COOKIE")
             self._cached_token = tok
             self._cached_expires_at = expires_at
             self._cached_source = "env:FTNUAA_COOKIE"
@@ -640,40 +762,60 @@ class TokenManager:
             try:
                 cookies = load_cookies(cookie_file)
             except Exception as exc:
-                raise AuthenticationError(f"Failed to parse {cookie_file}: {exc}") from exc
-            tok, expires_at = self._exchange_cookie_for_jwt(http_client, cookies, f"file:{cookie_file}")
+                raise FtnuaaAuthError(
+                    f"解析 {cookie_file.name} 失败: {exc}",
+                    code=AUTH_EXPIRED,
+                ) from exc
+            tok, expires_at = await self._exchange_cookie_for_jwt(http_client, cookies, f"file:{cookie_file}")
             self._cached_token = tok
             self._cached_expires_at = expires_at
             self._cached_source = f"file:{cookie_file}"
             return tok
 
-        raise AuthenticationError(
-            "No credentials found. Provide cookie.json (exported from "
-            "http://ft.nuaa.edu.cn/jy-application-resourcemanage/authority/me), "
-            "auth.json, FTNUAA_COOKIE, or FTNUAA_JWT_TOKEN."
+        if saw_expired_jwt:
+            raise FtnuaaAuthError(
+                "本地 JWT（auth.json 或 FTNUAA_JWT_TOKEN）已过期，且无可用 Cookie 自动换取新令牌。",
+                code=AUTH_EXPIRED,
+                hint="请运行 uv run ftnuaa-cli login 重新登录刷新凭据。",
+            )
+
+        raise FtnuaaAuthError(
+            "未找到本地凭据文件。",
+            code=AUTH_MISSING,
+            hint="请运行 uv run ftnuaa-cli login 登录，或通过 uv run ftnuaa-cli auth import 导入凭据。",
         )
 
     def inspect_local_status(self) -> dict[str, Any]:
         """Inspect local credential files WITHOUT ever returning cookie or token values."""
         auth_file, cookie_file = self._refresh_file_discovery()
         now = time.time()
+        permission_warnings: list[str] = []
 
         cookie_info: dict[str, Any] = {
             "file": str(cookie_file) if cookie_file else None,
             "exists": bool(cookie_file and cookie_file.is_file()),
             "count": 0,
+            "active_count": 0,
+            "expired_count": 0,
             "names": [],
             "paths": [],
             "has_session_cookie": False,
         }
         if cookie_file and cookie_file.is_file():
+            perm_warn = _check_file_perm_warning(cookie_file)
+            if perm_warn:
+                permission_warnings.append(perm_warn)
             try:
                 cookies = load_cookies(cookie_file)
+                active_cookies = [c for c in cookies if not _is_cookie_expired(c, now)]
+                expired_count = len(cookies) - len(active_cookies)
                 cookie_info["count"] = len(cookies)
-                cookie_info["names"] = [str(c.get("name")) for c in cookies]
-                cookie_info["paths"] = sorted({str(c.get("path") or "/") for c in cookies})
+                cookie_info["active_count"] = len(active_cookies)
+                cookie_info["expired_count"] = expired_count
+                cookie_info["names"] = [str(c.get("name")) for c in active_cookies]
+                cookie_info["paths"] = sorted({str(c.get("path") or "/") for c in active_cookies})
                 cookie_info["has_session_cookie"] = any(
-                    str(c.get("name")) == REQUIRED_SESSION_COOKIE for c in cookies
+                    str(c.get("name")) == REQUIRED_SESSION_COOKIE for c in active_cookies
                 )
             except Exception as exc:
                 cookie_info["error"] = f"parse_error: {type(exc).__name__}"
@@ -683,19 +825,51 @@ class TokenManager:
             "exists": bool(auth_file and auth_file.is_file()),
             "has_jwt_token": False,
             "expires_at": None,
+            "expires_in_hours": None,
             "is_fresh": False,
         }
         if auth_file and auth_file.is_file():
+            perm_warn = _check_file_perm_warning(auth_file)
+            if perm_warn:
+                permission_warnings.append(perm_warn)
             try:
                 tok = _load_auth_file_token(auth_file)
                 exp = decode_jwt_exp(tok) if tok else None
                 auth_info["has_jwt_token"] = bool(tok)
                 auth_info["expires_at"] = _format_ts(exp)
+                auth_info["expires_in_hours"] = round((exp - now) / 3600.0, 2) if exp is not None else None
                 auth_info["is_fresh"] = _is_token_fresh(tok, now)
             except Exception as exc:
                 auth_info["error"] = f"parse_error: {type(exc).__name__}"
 
+        env_jwt_exp = decode_jwt_exp(self.settings.jwt_token_env) if self.settings.jwt_token_env else None
         env_jwt_fresh = _is_token_fresh(self.settings.jwt_token_env, now) if self.settings.jwt_token_env else False
+
+        # Determine high-level credentials status and earliest known JWT remaining hours
+        jwt_remaining_h: float | None = None
+        if env_jwt_fresh and env_jwt_exp is not None:
+            jwt_remaining_h = round((env_jwt_exp - now) / 3600.0, 2)
+        elif auth_info["is_fresh"] and auth_info["expires_in_hours"] is not None:
+            jwt_remaining_h = auth_info["expires_in_hours"]
+        elif self._cached_token and self._cached_expires_at > now:
+            jwt_remaining_h = round((self._cached_expires_at - now) / 3600.0, 2)
+
+        credentials_ready = bool(
+            cookie_info["has_session_cookie"]
+            or auth_info["is_fresh"]
+            or env_jwt_fresh
+            or self.settings.cookie_env
+        )
+        if credentials_ready:
+            if jwt_remaining_h is not None and jwt_remaining_h * 3600.0 < _EXPIRING_SOON_SECONDS:
+                credentials_status = "expiring_soon"
+            else:
+                credentials_status = "valid"
+        elif auth_info["has_jwt_token"] or cookie_info["expired_count"] > 0 or bool(self.settings.jwt_token_env):
+            credentials_status = "expired"
+        else:
+            credentials_status = "missing"
+
         return {
             "base_url": self.settings.base_url,
             "download_dir": str(self.settings.download_dir),
@@ -706,10 +880,8 @@ class TokenManager:
             "env_has_cookie": bool(self.settings.cookie_env),
             "cached_source": self._cached_source or None,
             "cached_token_expires_at": _format_ts(self._cached_expires_at) if self._cached_token else None,
-            "credentials_ready": bool(
-                cookie_info["has_session_cookie"]
-                or auth_info["is_fresh"]
-                or env_jwt_fresh
-                or self.settings.cookie_env
-            ),
+            "jwt_expires_in_hours": jwt_remaining_h,
+            "credentials_status": credentials_status,
+            "credentials_ready": credentials_ready,
+            "permission_warnings": permission_warnings,
         }

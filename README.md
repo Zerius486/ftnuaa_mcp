@@ -1,17 +1,18 @@
 # 飞天云课堂 (NUAA) 全功能只读 MCP
 
-让支持 MCP 的 AI 客户端（如 Antigravity、Codex、Claude Desktop 等）通过 **stdio** 只读访问南京航空航天大学 [飞天云课堂](http://ft.nuaa.edu.cn)：涵盖学期与课程检索、教学班全量课次浏览、多视角回放视频/音频下载、课堂字幕与逐字稿提取、AI 课程概要（Markdown 与 Word）、AI 切片 PPT 截图与 OCR 索引，以及课程上传附件列表查询。
+让支持 MCP 的 AI 客户端（如 Antigravity、Codex、Claude Desktop、DeepSeek Harness 等）通过 **stdio** 只读访问南京航空航天大学 [飞天云课堂](http://ft.nuaa.edu.cn)：涵盖学期与课程检索、教学班全量课次浏览、多视角回放视频/音频下载、课堂字幕与逐字稿提取、AI 课程概要（Markdown 与 Word）、AI 切片 PPT 截图与 OCR 索引，以及课程上传附件列表查询。
 
 ## 核心特性
 
-- **12 个只读 MCP 工具 + 配套 CLI**：覆盖查学期、找课、看课次、读字幕/AI 概要/PPT 索引、下回放与复习资料全场景。
-- **多视角断点续传与复习资料一键打包**：自动识别 `教师1`/`教师2`/`学生1`/`学生2`/`PPT`/`电子白板`/`合成通道` 视角与文件大小；MP4 支持 `.part` + HTTP `Range` 断点续传与原子重命名，支持 `ffmpeg` 纯音频 `.m4a` 提取与 HLS `.m3u8` 转封装；字幕导出 ZIP 自动解压（失败回退 JSON 生成），AI PPT 自动下载原图并生成 `slides_ocr.md` 索引。
-- **终端链接与本机浏览器双登录模式 + 热加载**：默认提供类似 `gcloud` 的终端可点击链接登录（全平台与无桌面 SSH 通用），桌面端支持 `--auto` 复用本机可见 Edge/Chrome/Chromium 自动抓取并关窗；另提供万能 `auth import`（支持 `/oauth2/token` JSON、`Copy as cURL`、`auth.json`、Cookie-Editor JSON、Netscape `cookies.txt`、裸 JWT 与 `Cookie:` Header）。监听凭据文件 `mtime` 自动热加载，无需重启 MCP。
+- **12 个只读 MCP 工具 + 4 个内置 Prompts + 配套 CLI**：覆盖查学期、找课、看课次、读字幕/AI 概要/PPT 索引、整理复习讲义、跨课定位知识点与批量下载回放资料全场景。
+- **全异步引擎与实时进度推送**：基于 `httpx.AsyncClient`、`lifespan` 与 MCP `report_progress`；全部工具声明 `ToolAnnotations`、Pydantic 参数约束与结构化 `error_code` / `retryable` / `hint`。
+- **多视角断点续传与防空壳资料校验**：自动识别 `教师1`/`教师2`/`学生1`/`学生2`/`PPT`/`电子白板`/`合成通道` 视角与文件大小；MP4 支持 `.part` + HTTP `Range` 断点续传、断流自动重试、伪 HTML 识别与体积上限；支持 `ffmpeg`（带协议白名单与超时）纯音频 `.m4a` 提取与 HLS `.m3u8` 转封装；字幕导出自动识别完整 ZIP（含空 ZIP `PK\x05\x06`）与空壳文本并支持自愈重下。
+- **终端链接与本机浏览器双登录模式 + 热加载**：默认提供类似 `gcloud` 的终端可点击链接登录（全平台与无桌面 SSH 通用），桌面端支持 `--auto` 复用本机可见 Edge/Chrome/Chromium 自动抓取并关窗；另提供万能 `auth import`（支持 `/oauth2/token` JSON、`Copy as cURL`、`Copy as PowerShell`、`auth.json`、Cookie-Editor JSON、Netscape `cookies.txt`、裸 JWT 与 `Cookie:` Header）。监听凭据文件 `mtime` 自动热加载，无需重启 MCP。
 - **严格只读安全边界**：
-  - 仅调用只读查询与下载接口，绝不修改平台状态或触碰账号密码。
-  - 认证回调路径受动态反机器人校验保护，本项目不破解、不绕过任何校验，登录全程由用户在自己的浏览器中完成。
-  - 凭据以 `0600` 权限原子写入本地文件；工具与日志绝不返回 Cookie、Token 明文或手机号/邮箱/身份证号等隐私字段。
-  - 下载前校验相对 `subdir` 路径穿越防护，支持 `skip` / `overwrite` / `rename` 冲突策略；单节课失败不中断批量任务。
+  - 仅调用只读 GET 与白名单只读 POST 接口，API 客户端禁用自动重定向（防止跨主机泄露 `jwt-token`），并校验域名/协议白名单。
+  - 认证回调路径受动态反机器人校验保护，本项目不破解、不绕过任何校验；遇 HTTP 412 或重试后仍 401 立即中止批量任务。
+  - 凭据以 `0600` 原子创建写入本地文件；工具与日志绝不返回 Cookie、Token 明文或隐私字段。
+  - MCP 下载工具仅开放下载根目录内的相对 `subdir`，拦截路径穿越与任意 `output_dir` 越界。
 
 ## 1. 安装
 
@@ -57,7 +58,7 @@ uv run ftnuaa-cli login --auto
 
 > 无桌面远程主机可在桌面端运行 `uv run ftnuaa-cli login --sync-to <ssh-host>`（默认同步至 `~/projects/ftnuaa_mcp`，也可写 `<ssh-host>:<remote_dir>`）。
 
-若已从浏览器导出凭据，也可一键导入（支持 `/oauth2/token` JSON、`Copy as cURL`、`auth.json`、Cookie-Editor JSON、Netscape `cookies.txt`、裸 JWT 或 `Cookie:` Header；传 `-` 可从标准输入粘贴）：
+若已从浏览器导出凭据，也可一键导入（支持 `/oauth2/token` JSON、`Copy as cURL`、`Copy as PowerShell`、`auth.json`、Cookie-Editor JSON、Netscape `cookies.txt`、裸 JWT 或 `Cookie:` Header；传 `-` 可从标准输入粘贴）：
 
 ```bash
 uv run ftnuaa-cli auth import path/to/cookies.txt
@@ -75,10 +76,13 @@ uv run ftnuaa-cli auth import path/to/cookies.txt
 | `FTNUAA_DOWNLOAD_DIR` | `<项目目录>/downloads` | 视频回放与复习资料下载根目录 |
 | `FTNUAA_API_TIMEOUT` | `30` | API 请求超时（秒） |
 | `FTNUAA_DOWNLOAD_TIMEOUT` | `300` | 文件与视频下载超时（秒） |
+| `FTNUAA_MAX_FILE_MB` | `4096` | 单文件下载体积上限（MB） |
+| `FTNUAA_REQUEST_DELAY_MS` | `150` | API 请求最小间隔（毫秒），降低触发风控风险 |
+| `FTNUAA_EXTRA_DOMAINS` | 空 | 逗号分隔的附加合法媒体域名白名单 |
 
 ## 3. 接入 MCP 客户端
 
-参考 [mcp-config.example.json](mcp-config.example.json)（或直接运行 `uv run ftnuaa-cli config antigravity` 生成当前机器的完整配置，也支持 `codex` / `claude` / `cursor` / `generic`）：
+参考 [mcp-config.example.json](mcp-config.example.json)（或直接运行 `uv run ftnuaa-cli config antigravity` 生成当前机器的完整配置，也支持 `codex` / `claude` / `cursor` / `dsh` / `generic`）：
 
 ```json
 {
@@ -100,9 +104,9 @@ uv run ftnuaa-cli auth import path/to/cookies.txt
 ### 基础与课程导航
 | 工具名 | 说明 |
 | --- | --- |
-| `health_check` | 检查本地凭据文件状态（不泄露凭据明文），可选 `check_online=true` 校验当前登录用户 |
+| `health_check` | 检查本地凭据状态、权限告警、剩余有效期、`ffmpeg` 与白名单（不泄露凭据明文），可选 `check_online=true` |
 | `list_terms` | 列出飞天云课堂全部学期信息与当前学期标识 |
-| `list_courses` | 列出已选课程/教学班（默认当前学期），支持 `term_id`、`keyword` 与 `include_all_terms` |
+| `list_courses` | 列出已选课程/教学班（默认当前学期），支持 `term_id`、`keyword` 与 `include_all_terms`（含进度推送） |
 | `list_course_lessons` | 列出指定教学班（`tecl_id`）全部课次及回放、字幕、AI PPT、资料可用性标记 |
 | `list_course_resources` | 列出教学班（或指定课次）的上传课程附件列表 |
 
@@ -117,9 +121,17 @@ uv run ftnuaa-cli auth import path/to/cookies.txt
 ### 视频回放与资料下载
 | 工具名 | 说明 |
 | --- | --- |
-| `download_lesson_video` | 下载单节课视频回放（`.part` 断点续传）或提取 `.m4a` 音频，支持 `views` 选择（`auto`/`all`/编号/名称）与冲突策略 |
-| `download_lesson_materials` | 下载单节课复习资料：字幕（自动解压 ZIP 或 JSON 回退）、AI 概要（`.md` + 官方 `.docx`）及 AI PPT 截图与 OCR 索引 |
-| `download_course_replays` | 按 `lesson_ids`、`week`、`date_from`/`date_to` 与 `limit` 批量下载整门课程回放与资料，单节异常不中断整批 |
+| `download_lesson_video` | 下载单节课视频回放（`.part` 断点续传）或提取 `.m4a` 音频到下载根目录内，支持 `views` 选择、`subdir` 与冲突策略 |
+| `download_lesson_materials` | 下载单节课复习资料：字幕（自动解压 ZIP 并拒绝空壳/空 ZIP）、AI 概要（`.md` + `.docx`）及 AI PPT 截图与 OCR 索引 |
+| `download_course_replays` | 按 `lesson_ids`、`week`、`date_from`/`date_to` 与 `limit` 批量下载整门课程回放与资料（目录内采用精简命名）；遇 412/认证失效立即中止 |
+
+### 内置 MCP Prompts（共 4 个）
+| Prompt 名称 | 用途 |
+| --- | --- |
+| `review_lesson` | 结合 AI 概要、关键时段字幕与 PPT 索引整理单节课复习笔记 |
+| `exam_cram_outline` | 汇总课程多周 AI 课程概要与核心要点，生成考前复习提纲 |
+| `sync_course_replays` | 按周次增量同步课程回放视频/音频与全部复习资料 |
+| `find_topic_in_course` | 跨课次定位特定知识点并给出精确回放时间戳 |
 
 ## 5. CLI 使用示例
 
@@ -127,7 +139,8 @@ uv run ftnuaa-cli auth import path/to/cookies.txt
 uv run ftnuaa-cli login                            # 终端打印登录链接并粘贴 JSON（推荐）
 uv run ftnuaa-cli login --auto                     # 桌面端拉起 Edge/Chrome 自动抓取并关窗
 uv run ftnuaa-cli auth import cookies.txt          # 从文件导入凭据（传 - 从 stdin 粘贴）
-uv run ftnuaa-cli config antigravity               # 输出对应客户端的 MCP 配置片段
+uv run ftnuaa-cli doctor --online                  # 全面体检凭据、权限、ffmpeg、浏览器与代理
+uv run ftnuaa-cli config antigravity               # 输出对应客户端的 MCP 配置片段（含 dsh/codex）
 uv run ftnuaa-cli health --online                  # 检查本地凭据并在线校验登录态
 uv run ftnuaa-cli terms                            # 列出学期
 uv run ftnuaa-cli courses                          # 列出当前学期课程
@@ -141,9 +154,10 @@ uv run ftnuaa-cli download-course <tecl_id> --week 13 --no-video
 ## 6. 开发与测试
 
 ```bash
+uv run ruff check .
 uv run pytest -v
 ```
 
 ## 许可证
 
-MITNC-1.0（MIT + NO CLAUDE，`LicenseRef-MITNC-1.0`）— 见 [LICENSE](LICENSE)。项目许可证适用于本项目代码，不授予第三方课程视频与课件的复制或再分发权；请遵守学校、平台及授课教师的使用要求。
+MIT + NO CLAUDE License (`MITNC-1.0`) — 见 [LICENSE](LICENSE)。项目许可证适用于本项目代码，不授予第三方课程视频与课件的复制或再分发权；请遵守学校、平台及授课教师的使用要求。
