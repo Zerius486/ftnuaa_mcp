@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ftnuaa-mcp"
-version = "0.5.0"
+version = "0.5.1"
 description = "Read-only async MCP server and CLI for NUAA Feitian Cloud Classroom replay and review material downloads"
 readme = "README.md"
-license = "LicenseRef-MITNC-1.0"
+license = "LicenseRef-MITNC-1.1"
 license-files = ["LICENSE"]
 authors = [
     { name = "Daoqingfeng Cai", email = "cdqf486@nuaa.edu.cn" },

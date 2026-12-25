@@ -171,4 +171,4 @@ uv run pytest -v
 
 ## 许可证
 
-MIT + NO CLAUDE License (`MITNC-1.0`) — 见 [LICENSE](LICENSE)。项目许可证适用于本项目代码，不授予第三方课程视频与课件的复制或再分发权；请遵守学校、平台及授课教师的使用要求。
+MIT + No Capture License (`MITNC-1.1`) — 见 [LICENSE](LICENSE)。项目许可证适用于本项目代码，不授予第三方课程视频与课件的复制或再分发权；请遵守学校、平台及授课教师的使用要求。
